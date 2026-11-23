@@ -191,9 +191,57 @@ async function loadInventory(fetchInventory, loadLegacy) {
 }
 
 
-// En esta fase todo el inventario es de solo lectura, también el fallback.
+// Las escrituras locales heredadas permanecen desactivadas.
 function inventoryIsReadOnly() {
   return true;
+}
+
+async function writeContainer(url, method, body, previous = null) {
+  if (loadState !== "remote") return null;
+  try {
+    const response = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!response.ok) {
+      const messages = {
+        401: "Tu sesión ha caducado. Vuelve a acceder; no se ha guardado el cambio.",
+        403: "No tienes permiso para guardar este cambio.",
+        404: "No se ha encontrado el contenedor o su destino. Recarga los datos.",
+        409: previous ? "El contenedor cambió en otro dispositivo. Recarga los datos antes de volver a intentarlo." : "No se pudo crear el contenedor por un conflicto. Recarga los datos antes de volver a intentarlo."
+      };
+      window.alert(messages[response.status] || "No se ha podido guardar el cambio. Comprueba la conexión y vuelve a intentarlo.");
+      return null;
+    }
+    const result = await response.json();
+    const c = result.container;
+    if (!c || !c.id || !c.uid || !Number.isSafeInteger(c.version) || c.version < 1 || (previous && c.id !== previous.id)) throw new Error("Invalid response");
+    const updated = { ...c, locationId: c.location_id, zoneId: c.zone_id, type: c.type || "", note: c.note || "", items: previous ? previous.items : [] };
+    if (previous) data.containers[data.containers.indexOf(previous)] = updated;
+    else {
+      data.containers.push(updated);
+      data.nextContainerNumber = Math.max(data.nextContainerNumber, maxContainerNumber(data) + 1);
+    }
+    return updated;
+  } catch {
+    window.alert("No se pudo confirmar el cambio. Comprueba la conexión y recarga los datos antes de volver a intentarlo.");
+    return null;
+  }
+}
+
+function bindCreateContainer(locationId, zoneId) {
+  let pending = false;
+  app.querySelector("#newContainerForm").addEventListener("submit", async event => {
+    event.preventDefault();
+    if (pending || loadState !== "remote") return;
+    const name = document.querySelector("#newName").value.trim();
+    const type = document.querySelector("#newType").value.trim();
+    if (!name || !type) { showToast("Completa nombre y tipo"); return; }
+    pending = true;
+    const created = await writeContainer("/api/containers", "POST", {
+      inventory_id: "home-main", uid: newId("container"), location_id: locationId, zone_id: zoneId,
+      name, type, note: document.querySelector("#newNote").value.trim()
+    });
+    pending = false;
+    if (created) { showToast("Contenedor creado"); navigate(`#container/${created.id}`); }
+  });
 }
 
 function saveData() {
@@ -565,12 +613,6 @@ function newContainerView(zoneId) {
         <input id="newNote" placeholder="Opcional" autocomplete="off" />
       </div>
 
-      <div class="field">
-        <label for="newItems">Índice</label>
-        <textarea id="newItems" spellcheck="true" placeholder="Una entrada por línea"></textarea>
-        <p class="helper">Puedes dejarlo vacío y completar el índice más adelante.</p>
-      </div>
-
       <div class="actions">
         <button type="button" class="secondary-button" data-cancel>Cancelar</button>
         <button type="submit" class="primary-button">Crear contenedor</button>
@@ -582,38 +624,7 @@ function newContainerView(zoneId) {
   app.querySelector("[data-back]")?.addEventListener("click", back);
   app.querySelector("[data-cancel]")?.addEventListener("click", back);
 
-  app.querySelector("#newContainerForm").addEventListener("submit", event => {
-    event.preventDefault();
-    if (inventoryIsReadOnly()) return;
-
-    const name = document.querySelector("#newName").value.trim();
-    const type = document.querySelector("#newType").value.trim();
-
-    if (!name || !type) {
-      showToast("Completa nombre y tipo");
-      return;
-    }
-
-    let id;
-    try { id = nextContainerId(); }
-    catch (error) { window.alert(error.message); return; }
-    const container = {
-      id,
-      uid: newId("container"),
-      locationId: zone.locationId,
-      zoneId: zone.id,
-      name,
-      type,
-      note: document.querySelector("#newNote").value.trim(),
-      items: itemNamesFromTextarea(document.querySelector("#newItems").value).map(name => normalizeItem(name))
-    };
-
-    data.containers.push(container);
-    data.nextContainerNumber += 1;
-    saveData();
-    showToast("Contenedor creado");
-    setTimeout(() => navigate(`#container/${id}`), 250);
-  });
+  bindCreateContainer(zone.locationId, zone.id);
 }
 
 
@@ -653,12 +664,6 @@ function newLocationContainerView(locationId) {
         <input id="newNote" placeholder="Opcional" autocomplete="off" />
       </div>
 
-      <div class="field">
-        <label for="newItems">Índice</label>
-        <textarea id="newItems" spellcheck="true" placeholder="Una entrada por línea"></textarea>
-        <p class="helper">Puedes dejarlo vacío y completar el índice más adelante.</p>
-      </div>
-
       <div class="actions">
         <button type="button" class="secondary-button" data-cancel>Cancelar</button>
         <button type="submit" class="primary-button">Crear contenedor</button>
@@ -670,37 +675,7 @@ function newLocationContainerView(locationId) {
   app.querySelector("[data-back]")?.addEventListener("click", back);
   app.querySelector("[data-cancel]")?.addEventListener("click", back);
 
-  app.querySelector("#newContainerForm").addEventListener("submit", event => {
-    event.preventDefault();
-    if (inventoryIsReadOnly()) return;
-
-    const name = document.querySelector("#newName").value.trim();
-    const type = document.querySelector("#newType").value.trim();
-
-    if (!name || !type) {
-      showToast("Completa nombre y tipo");
-      return;
-    }
-
-    let id;
-    try { id = nextContainerId(); }
-    catch (error) { window.alert(error.message); return; }
-    data.containers.push({
-      id,
-      uid: newId("container"),
-      locationId: loc.id,
-      zoneId: null,
-      name,
-      type,
-      note: document.querySelector("#newNote").value.trim(),
-      items: itemNamesFromTextarea(document.querySelector("#newItems").value).map(name => normalizeItem(name))
-    });
-
-    data.nextContainerNumber += 1;
-    saveData();
-    showToast("Contenedor creado");
-    setTimeout(() => navigate(`#container/${id}`), 250);
-  });
+  bindCreateContainer(loc.id, null);
 }
 
 function containerView(id) {
@@ -742,7 +717,7 @@ function containerView(id) {
           <div class="index-item-copy"><strong>${escapeHTML(item.name)}</strong>${item.note ? `<small>Con nota</small>` : ""}</div>
           <span class="chevron">›</span>
         </button>
-      `).join("") : `<div class="empty"><strong>Índice vacío</strong>Edita este contenedor para añadir contenido.</div>`}
+      `).join("") : `<div class="empty"><strong>Índice vacío</strong>Todavía no se pueden añadir elementos.</div>`}
     </section>
 
     <div class="actions">
@@ -785,20 +760,22 @@ function moveContainerView(id) {
   locationSelect.addEventListener("change", () => renderZoneOptions());
   app.querySelector("[data-back]").addEventListener("click", back);
   app.querySelector("[data-cancel]").addEventListener("click", back);
-  app.querySelector("#moveContainerForm").addEventListener("submit", event => {
+  let pending = false;
+  app.querySelector("#moveContainerForm").addEventListener("submit", async event => {
     event.preventDefault();
-    if (inventoryIsReadOnly()) return;
+    if (pending || loadState !== "remote") return;
     const locationId = locationSelect.value;
     const zoneId = zoneSelect.value || null;
     if (!locationById(locationId) || (zoneId && zoneById(zoneId)?.locationId !== locationId)) {
       window.alert("Selecciona una ubicación y una zona válidas. No se ha movido el contenedor.");
       return;
     }
-    c.locationId = locationId;
-    c.zoneId = zoneId;
-    saveData();
-    showToast("Contenedor movido");
-    back();
+    pending = true;
+    const updated = await writeContainer(`/api/containers/${encodeURIComponent(c.id)}/move?inventory_id=home-main`, "PATCH", {
+      expected_version: c.version, location_id: locationId, zone_id: zoneId
+    }, c);
+    pending = false;
+    if (updated) { showToast("Contenedor movido"); back(); }
   });
 }
 
@@ -815,7 +792,6 @@ function editView(id) {
       <div class="field"><label for="type">Tipo</label><input id="type" value="${escapeHTML(c.type)}" autocomplete="off" /></div>
       <div class="field"><label for="note">Nota</label><input id="note" value="${escapeHTML(c.note || "")}" autocomplete="off" /></div>
 
-      <div class="field"><label for="items">Índice</label><textarea id="items" spellcheck="true">${escapeHTML(c.items.map(item => item.name).join("\n"))}</textarea><p class="helper">Una entrada por línea. Puedes añadir, borrar o reordenar libremente.</p></div>
 
       <div class="actions">
         <button type="button" class="secondary-button" data-cancel>Cancelar</button>
@@ -829,16 +805,19 @@ function editView(id) {
   app.querySelector("[data-back]")?.addEventListener("click", back);
   app.querySelector("[data-cancel]")?.addEventListener("click", back);
 
-  app.querySelector("#editorForm").addEventListener("submit", event => {
+  let pending = false;
+  app.querySelector("#editorForm").addEventListener("submit", async event => {
     event.preventDefault();
-    if (inventoryIsReadOnly()) return;
-    c.name = app.querySelector("#name").value.trim() || c.name;
-    c.type = app.querySelector("#type").value.trim() || c.type;
-    c.note = app.querySelector("#note").value.trim();
-    c.items = reconcileItems(c.items, itemNamesFromTextarea(app.querySelector("#items").value));
-    saveData();
-    showToast("Contenedor actualizado");
-    setTimeout(back, 250);
+    if (pending || loadState !== "remote") return;
+    const name = app.querySelector("#name").value.trim();
+    const type = app.querySelector("#type").value.trim();
+    if (!name) { showToast("Completa el nombre"); return; }
+    pending = true;
+    const updated = await writeContainer(`/api/containers/${encodeURIComponent(c.id)}?inventory_id=home-main`, "PATCH", {
+      expected_version: c.version, name, type, note: app.querySelector("#note").value.trim()
+    }, c);
+    pending = false;
+    if (updated) { showToast("Contenedor actualizado"); back(); }
   });
 }
 function itemView(containerUid, itemId) {
@@ -1175,7 +1154,7 @@ function route() {
   const raw = location.hash.replace(/^#/, "") || "home";
   const [section, id] = raw.split("/");
 
-  if (inventoryIsReadOnly() && ["zones-edit", "new", "new-location", "edit", "move"].includes(section)) {
+  if (section === "zones-edit" || (loadState !== "remote" && ["new", "new-location", "edit", "move"].includes(section))) {
     screenTitle.textContent = "Edición no disponible";
     app.innerHTML = `<div class="empty"><strong>Edición no disponible todavía</strong>Esta acción aún no está conectada a la sincronización remota. No se ha guardado ningún cambio.<div class="actions"><button class="primary-button" data-home>Ir al inicio</button></div></div>`;
     app.querySelector("[data-home]")?.addEventListener("click", () => navigate("#home"));
