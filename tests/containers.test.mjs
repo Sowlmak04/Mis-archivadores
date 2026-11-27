@@ -903,6 +903,40 @@ async function rejectItem(method, body, status = 400, path) {
   return response;
 }
 
+test("DELETE protege las fotos en la propia sentencia SQL", () => {
+  assert.match(workerSource, /DELETE FROM items WHERE[\s\S]*?AND NOT EXISTS\s*\(SELECT 1 FROM item_photos WHERE item_id = items\.id\)\s+RETURNING/);
+});
+
+test("DELETE sin fotos elimina el elemento", async () => {
+  await seedItem();
+  const response = await itemCall("DELETE", {expected_version: 4});
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).item.id, "item-test");
+  assert.equal(await itemRow(), null);
+});
+
+for (const count of [1, 3]) test(`DELETE con ${count} fotos conserva el elemento y sus metadatos`, async () => {
+  await seedItem();
+  for (let i = 0; i < count; i++) {
+    await db.prepare("INSERT INTO item_photos (id, item_id, object_key, position, created_at) VALUES (?1, 'item-test', ?2, ?3, ?4)")
+      .bind(`photo-${i}`, `object-${i}`, i, timestamp).run();
+  }
+  const before = await itemRow();
+  const photosBefore = (await db.prepare("SELECT * FROM item_photos ORDER BY id").all()).results;
+  let response = await itemCall("DELETE", {expected_version: 4});
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).error.code, "ITEM_HAS_PHOTOS");
+  response = await itemCall("DELETE", {expected_version: 3});
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).error.code, "VERSION_CONFLICT");
+  response = await apiCall(`${itemPath}/item-test${itemQuery}`, "user-b", "DELETE", {expected_version: 4});
+  assert.equal(response.status, 403);
+  response = await itemCall("DELETE", {expected_version: 4}, `${itemPath}/item-test?inventory_id=other`);
+  assert.equal(response.status, 404);
+  assert.deepEqual(await itemRow(), before);
+  assert.deepEqual((await db.prepare("SELECT * FROM item_photos ORDER BY id").all()).results, photosBefore);
+});
+
 for (const [first, second] of [["PATCH", "PATCH"], ["PATCH", "DELETE"], ["DELETE", "DELETE"]]) {
   test(`items concurrencia ${first} vs ${second}`, async () => {
     await seedItem();

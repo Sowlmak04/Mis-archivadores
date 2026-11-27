@@ -400,23 +400,27 @@ async function writeItem(request, env, url, containerId, itemId, identity) {
         .bind(containerId, inventoryId, access.userId, itemId, body.expected_version, new Date().toISOString(), ...editable.map(key => key === "name" ? body[key].trim() : body[key]));
     } else {
       mutation = env.DB.prepare(`DELETE FROM items WHERE container_id = ?1 AND id = ?4 AND version = ?5
-        AND ${scope} AND ${permission} RETURNING ${columns}`)
+        AND ${scope} AND ${permission}
+        AND NOT EXISTS (SELECT 1 FROM item_photos WHERE item_id = items.id) RETURNING ${columns}`)
         .bind(containerId, inventoryId, access.userId, itemId, body.expected_version);
     }
-    const [authorization, container, result, current] = await env.DB.batch([
+    const [authorization, container, result, current, photos] = await env.DB.batch([
       env.DB.prepare("SELECT role FROM inventory_memberships WHERE inventory_id = ? AND user_id = ?").bind(inventoryId, access.userId),
       env.DB.prepare(`SELECT c.id FROM containers c JOIN locations l ON l.id = c.location_id WHERE c.id = ? AND l.inventory_id = ?`).bind(containerId, inventoryId),
       mutation,
       env.DB.prepare(`SELECT ${columns} FROM items WHERE container_id = ? AND id = ? AND EXISTS
         (SELECT 1 FROM containers c JOIN locations l ON l.id = c.location_id WHERE c.id = items.container_id AND l.inventory_id = ?)`)
-        .bind(containerId, itemId, inventoryId)
+        .bind(containerId, itemId, inventoryId),
+      ...(request.method === "DELETE" ? [env.DB.prepare("SELECT 1 FROM item_photos WHERE item_id = ? LIMIT 1").bind(itemId)] : [])
     ]);
-    if ([authorization, container, result, current].some(r => !r.success)) throw new Error("D1 batch failed");
+    if ([authorization, container, result, current, ...(photos ? [photos] : [])].some(r => !r.success)) throw new Error("D1 batch failed");
     const effective = membershipAccess(access.userId, inventoryId, "write", authorization.results[0]?.role);
     if (effective.error) return effective.error;
     if (!container.results.length) return apiError(404, "CONTAINER_NOT_FOUND", "El contenedor no existe en ese inventario.");
     if (result.results.length === 1) return apiJson({ item: result.results[0] }, creating ? 201 : 200);
     if (!creating && !current.results.length) return apiError(404, "ITEM_NOT_FOUND", "El elemento no existe en ese contenedor.");
+    if (request.method === "DELETE" && current.results[0].version === body.expected_version && photos.results.length)
+      return apiError(409, "ITEM_HAS_PHOTOS", "No se puede eliminar el elemento porque tiene fotografias asociadas.");
     if (!creating) return apiJson({ error: { code: "VERSION_CONFLICT", message: "El elemento ha cambiado desde que lo leiste." }, current_item: current.results[0] }, 409);
     throw new Error("Unexpected D1 result");
   } catch (error) {
