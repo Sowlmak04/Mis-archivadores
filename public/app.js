@@ -79,6 +79,7 @@ function normalizeItem(item) {
     id: item?.id || newId("item"),
     name: String(item?.name || "").trim(),
     note: String(item?.note || "").trim(),
+    version: item?.version,
     photoKey: item?.photoKey || null,
     photos: Array.isArray(item?.photos) ? item.photos : []
   };
@@ -166,7 +167,7 @@ function adaptRemoteData(payload) {
   const items = new Map();
   for (const item of payload.items) {
     if (!items.has(item.container_id)) items.set(item.container_id, []);
-    items.get(item.container_id).push({ id: item.id, name: item.name, note: item.note || "", photos: photos.get(item.id) || [] });
+    items.get(item.container_id).push({ id: item.id, name: item.name, note: item.note || "", version: item.version, photos: photos.get(item.id) || [] });
   }
   return normalizeData({
     locations: payload.locations.map(location => ({ ...location })),
@@ -194,6 +195,40 @@ async function loadInventory(fetchInventory, loadLegacy) {
 // Las escrituras locales heredadas permanecen desactivadas.
 function inventoryIsReadOnly() {
   return true;
+}
+
+async function writeItem(container, method, body, previous = null) {
+  if (loadState !== "remote" || (previous && (!Number.isSafeInteger(previous.version) || previous.version < 1))) return null;
+  const url = `/api/containers/${encodeURIComponent(container.id)}/items${previous ? `/${encodeURIComponent(previous.id)}` : ""}?inventory_id=home-main`;
+  try {
+    const response = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!response.ok) {
+      let code;
+      try { code = (await response.json()).error?.code; } catch {}
+      const messages = {
+        400: "Los datos del elemento no son válidos. No se ha guardado el cambio.",
+        401: "Tu sesión ha caducado. Vuelve a acceder; no se ha guardado el cambio.",
+        403: "No tienes permiso para modificar este elemento.",
+        404: "No se ha encontrado el elemento o el contenedor. Recarga los datos.",
+        409: code === "ITEM_HAS_PHOTOS" ? "No se puede eliminar el elemento porque tiene fotografías asociadas. Recarga los datos." : code === "VERSION_CONFLICT" ? "El elemento ha cambiado en otro dispositivo. Recarga los datos antes de volver a intentarlo." : "Hay un conflicto. No se ha guardado el cambio; recarga los datos."
+      };
+      window.alert(messages[response.status] || "No se ha podido guardar el cambio. Recarga los datos antes de volver a intentarlo.");
+      return null;
+    }
+    const result = await response.json();
+    const item = result.item;
+    if (!item || !item.id || item.container_id !== container.id || !Number.isSafeInteger(item.version) || item.version < 1 || (previous && item.id !== previous.id)) throw new Error("Invalid response");
+    if (method === "DELETE") container.items.splice(container.items.indexOf(previous), 1);
+    else {
+      const updated = normalizeItem({ ...item, photos: previous?.photos || [] });
+      if (previous) container.items[container.items.indexOf(previous)] = updated;
+      else container.items.push(updated);
+    }
+    return item;
+  } catch {
+    window.alert("No se pudo confirmar el cambio. Comprueba la conexión y recarga los datos antes de volver a intentarlo.");
+    return null;
+  }
 }
 
 async function writeContainer(url, method, body, previous = null) {
@@ -717,9 +752,14 @@ function containerView(id) {
           <div class="index-item-copy"><strong>${escapeHTML(item.name)}</strong>${item.note ? `<small>Con nota</small>` : ""}</div>
           <span class="chevron">›</span>
         </button>
-      `).join("") : `<div class="empty"><strong>Índice vacío</strong>Todavía no se pueden añadir elementos.</div>`}
+      `).join("") : `<div class="empty"><strong>Índice vacío</strong>${loadState === "remote" ? "Añade el primer elemento." : "Sin elementos para mostrar."}</div>`}
     </section>
 
+    ${loadState === "remote" ? `<form class="editor" id="newItemForm">
+      <div class="field"><label for="newItemName">Nombre del elemento</label><input id="newItemName" required /></div>
+      <div class="field"><label for="newItemNote">Nota</label><textarea id="newItemNote"></textarea></div>
+      <button class="primary-button" type="submit">Añadir elemento</button>
+    </form>` : ""}
     <div class="actions">
       <button class="primary-button" data-edit>Editar contenedor</button>
       <button class="secondary-button" data-move>Mover contenedor</button>
@@ -732,6 +772,17 @@ function containerView(id) {
   app.querySelector("[data-edit]")?.addEventListener("click", () => navigate(`#edit/${c.id}`));
   app.querySelector("[data-move]")?.addEventListener("click", () => navigate(`#move/${c.id}`));
   app.querySelectorAll("[data-item]").forEach(btn => btn.addEventListener("click", () => navigate(`#item/${c.uid}/${btn.dataset.item}`)));
+  let pending = false;
+  app.querySelector("#newItemForm")?.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (pending || loadState !== "remote") return;
+    const name = app.querySelector("#newItemName").value.trim();
+    if (!name) { showToast("Completa el nombre"); return; }
+    pending = true;
+    const created = await writeItem(c, "POST", { name, note: app.querySelector("#newItemNote").value.trim() });
+    pending = false;
+    if (created) { showToast("Elemento añadido"); containerView(c.id); }
+  });
 }
 
 function moveContainerView(id) {
@@ -826,6 +877,7 @@ function itemView(containerUid, itemId) {
   if (!c || !item) return notFound();
   const loc = locationById(c.locationId);
   const zone = zoneById(c.zoneId);
+  const editable = loadState === "remote" && Number.isSafeInteger(item.version) && item.version > 0;
 
   screenTitle.textContent = item.name;
   setActiveTab("home");
@@ -837,20 +889,35 @@ function itemView(containerUid, itemId) {
       <p>${escapeHTML(loc?.name || "")}${zone ? ` · ${escapeHTML(zone.name)}` : ""} · ${escapeHTML(c.name)}</p>
     </section>
     <form class="editor" id="itemForm">
-      <div class="field"><label for="itemName">Nombre</label><input id="itemName" readonly value="${escapeHTML(item.name)}" autocomplete="off" required /></div>
-      <div class="field"><label for="itemNote">Nota</label><textarea id="itemNote" readonly class="item-note-input" placeholder="Opcional. Añade aquí detalles que ayuden a identificar este objeto.">${escapeHTML(item.note || "")}</textarea></div>
+      <div class="field"><label for="itemName">Nombre</label><input id="itemName" ${editable ? "" : "readonly"} value="${escapeHTML(item.name)}" autocomplete="off" required /></div>
+      <div class="field"><label for="itemNote">Nota</label><textarea id="itemNote" ${editable ? "" : "readonly"} class="item-note-input" placeholder="Opcional. Añade aquí detalles que ayuden a identificar este objeto.">${escapeHTML(item.note || "")}</textarea></div>
       <section class="photo-placeholder">
         <div class="photo-placeholder-icon">${uiIcon("box")}</div>
         <div><strong>Fotografía opcional</strong><p>La ficha ya está preparada para asociar una imagen a este elemento. La subida se activará con Cloudflare R2 para que la foto esté sincronizada entre dispositivos.</p></div>
       </section>
-      <div class="actions"><button type="button" class="secondary-button" data-cancel>Cancelar</button><span>La edición de elementos aún no está conectada a la sincronización remota.</span></div>
+      <div class="actions"><button type="button" class="secondary-button" data-cancel>Cancelar</button>${editable ? `<button type="submit" class="primary-button">Guardar elemento</button>${item.photos.length || item.photoKey ? `<span>No se puede eliminar un elemento con fotografías.</span>` : `<button type="button" class="secondary-button" data-delete-item>Eliminar elemento</button>`}` : `<span>La edición no está disponible. Recarga los datos cuando haya conexión.</span>`}</div>
     </form>
   `;
   const back = () => navigate(`#c/${c.uid}`);
   app.querySelector("[data-container-back]")?.addEventListener("click", back);
   app.querySelector("[data-cancel]")?.addEventListener("click", back);
-  app.querySelector("#itemForm")?.addEventListener("submit", event => {
+  let pending = false;
+  app.querySelector("#itemForm")?.addEventListener("submit", async event => {
     event.preventDefault();
+    if (!editable || pending) return;
+    const name = app.querySelector("#itemName").value.trim();
+    if (!name) { showToast("Completa el nombre"); return; }
+    pending = true;
+    const updated = await writeItem(c, "PATCH", { expected_version: item.version, name, note: app.querySelector("#itemNote").value.trim() }, item);
+    pending = false;
+    if (updated) { showToast("Elemento actualizado"); itemView(c.uid, item.id); }
+  });
+  app.querySelector("[data-delete-item]")?.addEventListener("click", async () => {
+    if (!editable || pending || item.photos.length || item.photoKey || !window.confirm(`¿Eliminar “${item.name}”?`)) return;
+    pending = true;
+    const deleted = await writeItem(c, "DELETE", { expected_version: item.version }, item);
+    pending = false;
+    if (deleted) { showToast("Elemento eliminado"); back(); }
   });
 }
 

@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 
 const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
-const remote = { inventory: { id: "home-main" }, locations: [{ id: "l", name: "Remota" }], zones: [{ id: "z", location_id: "l", name: "Zona" }], containers: [{ id: "C053", uid: "u", location_id: "l", zone_id: null, name: "Caja", type: null, version: 4 }], items: [{ id: "i", container_id: "C053", name: "Objeto", note: "Nota" }], item_photos: [{ id: "p", item_id: "i", object_key: "foto" }] };
+const remote = { inventory: { id: "home-main" }, locations: [{ id: "l", name: "Remota" }], zones: [{ id: "z", location_id: "l", name: "Zona" }], containers: [{ id: "C053", uid: "u", location_id: "l", zone_id: null, name: "Caja", type: null, version: 4 }], items: [{ id: "i", container_id: "C053", name: "Objeto", note: "Nota", version: 2 }], item_photos: [{ id: "p", item_id: "i", object_key: "foto" }] };
 const legacy = { locations: [{ id: "old", name: "Local" }], zones: [], containers: [], nextContainerNumber: 1 };
 
 async function launch(response, hash = "#home") {
@@ -51,15 +51,15 @@ for (const status of [401, 403, 404]) test(`${status} muestra error sin revelar 
   assert.equal(app.writes.length, 0);
 });
 
-test("rutas de escritura quedan bloqueadas y la ficha de elemento es de lectura", async () => {
+test("rutas de escritura no conectadas permanecen bloqueadas", async () => {
   for (const hash of ["#zones-edit"]) {
     const app = await launch(ok(), hash);
     assert.match(app.get("#app").innerHTML, /no está conectada/);
     assert.equal(app.writes.length, 0);
   }
   const item = await launch(ok(), "#item/u/i");
-  assert.match(item.get("#app").innerHTML, /readonly/);
-  assert.doesNotMatch(item.get("#app").innerHTML, /Guardar elemento/);
+  assert.match(item.get("#app").innerHTML, /Guardar elemento/);
+  assert.doesNotMatch(item.get("#app").innerHTML, /data-delete-item/);
   const transfer = await launch(ok(), "#transfer");
   assert.doesNotMatch(transfer.get("#app").innerHTML, /data-import>/);
 });
@@ -128,4 +128,143 @@ test("fallback mantiene bloqueadas las rutas de contenedor", async () => {
     assert.match(app.get("#app").innerHTML, /no est. conectada/);
     assert.equal(app.writes.length, 0);
   }
+});
+
+
+test("formularios de elementos crean, editan y eliminan remotamente con confirmacion", async () => {
+  for (const kind of ["create", "edit", "delete"]) {
+    const app = await launch(ok());
+    vm.runInContext(`
+      data.containers[0].items[0].photos = [];
+      globalThis.handlers = {}; globalThis.values = { '#newItemName': 'Nuevo', '#newItemNote': 'Detalle', '#itemName': 'Nuevo', '#itemNote': 'Detalle' };
+      app.querySelector = selector => ({ value: values[selector] || '', addEventListener: (event, callback) => { handlers[selector + ':' + event] = callback; } });
+      window.confirm = () => false;
+    `, app.context);
+    const server = { id: kind === "create" ? "j" : "i", container_id: "C053", name: "Nuevo", note: "Detalle", version: kind === "create" ? 1 : 3 };
+    app.context.fetch = async (...args) => { app.calls.push(args); return { ok: true, json: async () => ({ item: server }) }; };
+    vm.runInContext(kind === "create" ? "containerView('C053')" : "itemView('u', 'i')", app.context);
+    const handler = app.context.handlers[kind === "create" ? "#newItemForm:submit" : kind === "edit" ? "#itemForm:submit" : "[data-delete-item]:click"];
+    if (kind === "delete") {
+      await handler();
+      assert.equal(app.calls.length, 1);
+      app.context.window.confirm = () => true;
+    }
+    await handler({ preventDefault() {} });
+    const [url, options] = app.calls.at(-1);
+    assert.equal(options.method, kind === "create" ? "POST" : kind === "edit" ? "PATCH" : "DELETE");
+    assert.equal(url, `/api/containers/C053/items${kind === "create" ? "" : "/i"}?inventory_id=home-main`);
+    const body = JSON.parse(options.body);
+    if (kind !== "create") assert.equal(body.expected_version, 2);
+    if (kind !== "delete") assert.equal(body.name, "Nuevo");
+    assert.equal(vm.runInContext(`containerById('C053').items.find(i => i.id === '${server.id}')?.version`, app.context), kind === "delete" ? undefined : server.version);
+    assert.equal(app.writes.length, 0);
+  }
+});
+
+for (const [status, code] of [[400, "VALIDATION_ERROR"], [401, "UNAUTHORIZED"], [403, "FORBIDDEN"], [404, "ITEM_NOT_FOUND"], [409, "ITEM_HAS_PHOTOS"], [409, "VERSION_CONFLICT"], [409, "OTHER"], [500, "INTERNAL_ERROR"], ["network", ""]]) test(`error de elemento ${status} ${code} conserva datos`, async () => {
+  const app = await launch(ok());
+  const before = vm.runInContext("JSON.stringify(data)", app.context);
+  let message = "";
+  app.context.window.alert = value => { message = value; };
+  app.context.fetch = async () => { if (status === "network") throw Error("offline"); return { ok: false, status, json: async () => ({ error: { code } }) }; };
+  await vm.runInContext("writeItem(containerById('C053'), 'DELETE', {expected_version: 2}, containerById('C053').items[0])", app.context);
+  assert.equal(vm.runInContext("JSON.stringify(data)", app.context), before);
+  assert.equal(app.writes.length, 0);
+  assert.ok(message);
+  if (code === "ITEM_HAS_PHOTOS") assert.match(message, /fotograf/);
+  if (code === "VERSION_CONFLICT") assert.match(message, /otro dispositivo/);
+});
+
+test("fallback bloquea escrituras de elementos incluso al invocar el adaptador", async () => {
+  const app = await launch(new Error("offline"));
+  vm.runInContext("data = adaptRemoteData(" + JSON.stringify(remote) + ")", app.context);
+  vm.runInContext("containerView('C053')", app.context);
+  assert.doesNotMatch(app.get("#app").innerHTML, /newItemForm/);
+  vm.runInContext("itemView('u', 'i')", app.context);
+  assert.match(app.get("#app").innerHTML, /readonly/);
+  assert.doesNotMatch(app.get("#app").innerHTML, /Guardar elemento|data-delete-item/);
+  await vm.runInContext("writeItem(containerById('C053'), 'POST', {name: 'X', note: ''})", app.context);
+  assert.equal(app.calls.length, 1);
+  assert.equal(app.writes.length, 0);
+});
+
+async function setupItemForm() {
+  const app = await launch(ok());
+  vm.runInContext(`
+    globalThis.handlers = {};
+    globalThis.values = { '#newItemName': 'Nuevo', '#newItemNote': 'Detalle', '#itemName': 'Editado', '#itemNote': 'Nota nueva' };
+    globalThis.toasts = [];
+    showToast = message => toasts.push(message);
+    app.querySelector = selector => ({ value: values[selector] || '', addEventListener: (event, callback) => { handlers[selector + ':' + event] = callback; } });
+    window.confirm = () => true;
+  `, app.context);
+  return app;
+}
+
+for (const kind of ["create", "edit"]) {
+  for (const status of [400, 401, 403, 404, 409, 500, "network"]) {
+    test(`${kind}: error ${status} conserva el estado y no muestra éxito`, async () => {
+      const app = await setupItemForm();
+      const before = vm.runInContext("JSON.stringify(data.containers[0].items)", app.context);
+      let alertMessage = "";
+      app.context.window.alert = message => { alertMessage = message; };
+      app.context.fetch = async (...args) => {
+        app.calls.push(args);
+        if (status === "network") throw new Error("offline");
+        return { ok: false, status, json: async () => ({ error: { code: status === 409 ? "VERSION_CONFLICT" : "ERROR" } }) };
+      };
+      vm.runInContext(kind === "create" ? "containerView('C053')" : "itemView('u', 'i')", app.context);
+      await app.context.handlers[kind === "create" ? "#newItemForm:submit" : "#itemForm:submit"]({ preventDefault() {} });
+      assert.equal(app.calls.at(-1)[1].method, kind === "create" ? "POST" : "PATCH");
+      assert.equal(vm.runInContext("JSON.stringify(data.containers[0].items)", app.context), before);
+      assert.equal(vm.runInContext("data.containers[0].items[0].version", app.context), 2);
+      assert.equal(app.context.toasts.length, 0);
+      assert.ok(alertMessage);
+      assert.equal(app.writes.length, 0);
+    });
+  }
+}
+
+test("dos ediciones consecutivas utilizan la versión devuelta por el servidor", async () => {
+  const app = await setupItemForm();
+  const versions = [];
+  app.context.fetch = async (...args) => {
+    const body = JSON.parse(args[1].body);
+    versions.push(body.expected_version);
+    return { ok: true, json: async () => ({ item: { id: "i", container_id: "C053", name: body.name, note: body.note, version: body.expected_version + 1 } }) };
+  };
+  vm.runInContext("itemView('u', 'i')", app.context);
+  await app.context.handlers["#itemForm:submit"]({ preventDefault() {} });
+  assert.equal(vm.runInContext("data.containers[0].items[0].version", app.context), 3);
+  app.context.values["#itemName"] = "Segunda edición";
+  await app.context.handlers["#itemForm:submit"]({ preventDefault() {} });
+  assert.deepEqual(versions, [2, 3]);
+  assert.equal(vm.runInContext("data.containers[0].items[0].version", app.context), 4);
+  assert.equal(vm.runInContext("data.containers[0].items[0].name", app.context), "Segunda edición");
+  assert.equal(app.writes.length, 0);
+});
+
+test("una eliminación rechazada conserva el elemento en el índice", async () => {
+  const app = await setupItemForm();
+  vm.runInContext("data.containers[0].items[0].photos = []", app.context);
+  const before = vm.runInContext("JSON.stringify(data.containers[0].items)", app.context);
+  app.context.fetch = async (...args) => {
+    app.calls.push(args);
+    return { ok: false, status: 409, json: async () => ({ error: { code: "ITEM_HAS_PHOTOS" } }) };
+  };
+  vm.runInContext("itemView('u', 'i')", app.context);
+  await app.context.handlers["[data-delete-item]:click"]();
+  assert.equal(app.calls.at(-1)[1].method, "DELETE");
+  assert.equal(vm.runInContext("JSON.stringify(data.containers[0].items)", app.context), before);
+  assert.equal(app.context.toasts.length, 0);
+  vm.runInContext("containerView('C053')", app.context);
+  assert.match(app.get("#app").innerHTML, /data-item="i"/);
+  assert.match(app.get("#app").innerHTML, /Objeto/);
+});
+
+test("la ficha de un elemento con fotografías no ofrece eliminar", async () => {
+  const app = await launch(ok(), "#item/u/i");
+  assert.equal(vm.runInContext("data.containers[0].items[0].photos.length", app.context), 1);
+  assert.doesNotMatch(app.get("#app").innerHTML, /data-delete-item/);
+  assert.match(app.get("#app").innerHTML, /No se puede eliminar un elemento con fotografías/);
 });
