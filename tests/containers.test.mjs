@@ -60,7 +60,7 @@ async function migrate(database, files) {
 
 before(async () => {
   db = await mf.getD1Database("DB");
-  await migrate(db, ["0001_initial_schema.sql", "0002_add_inventories.sql", "0003_add_container_version.sql", "0004_add_users_and_memberships.sql"]);
+  await migrate(db, ["0001_initial_schema.sql", "0002_add_inventories.sql", "0003_add_container_version.sql", "0004_add_users_and_memberships.sql", "0005_add_item_version.sql"]);
   await db.batch([
     ...["user-a", "user-b", "user-c"].map(id => db.prepare(
       "INSERT INTO users VALUES (?1, ?2, ?3, ?3)"
@@ -342,7 +342,7 @@ test("cabeceras de las otras respuestas API existentes", async () => {
 // PATCH integration tests exercise the real Worker against ephemeral local D1.
 async function seedPatch(zone = null) {
   await db.prepare("UPDATE containers SET version = 4, zone_id = ? WHERE id = 'C053'").bind(zone).run();
-  await db.prepare("INSERT INTO items VALUES ('patch-item', 'C053', 'Item', 'Note', 2, ?1, ?1)").bind(timestamp).run();
+  await db.prepare("INSERT INTO items (id, container_id, name, note, position, created_at, updated_at) VALUES ('patch-item', 'C053', 'Item', 'Note', 2, ?1, ?1)").bind(timestamp).run();
 }
 const row = () => db.prepare("SELECT * FROM containers WHERE id = 'C053'").first();
 const items = async () => (await db.prepare("SELECT * FROM items ORDER BY id").all()).results;
@@ -820,3 +820,216 @@ test("Access JWT y membership D1 son capas separadas", async () => {
     await db.prepare("DELETE FROM user_identities WHERE id IN ('access-owner', 'access-viewer')").run();
   }
 });
+
+test("items: owner y editor crean, editan y eliminan con control de versión", async () => {
+  for (const [user, inventory, location] of [["user-a", "inventory-a", "inventory-a-location"], ["user-b", "inventory-b", "inventory-b-location"]]) {
+    const c = await apiCall("/api/containers", user, "POST", { inventory_id: inventory, uid: `items-${user}`, location_id: location, zone_id: null, name: "C", type: "", note: "" });
+    const id = (await c.json()).container.id;
+    const base = `/api/containers/${id}/items`;
+    let r = await apiCall(`${base}?inventory_id=${inventory}`, user, "POST", { name: " Item ", note: "Nota" });
+    assert.equal(r.status, 201); const item = (await r.json()).item;
+    assert.equal(item.name, "Item"); assert.equal(item.version, 1);
+    r = await apiCall(`${base}/${item.id}?inventory_id=${inventory}`, user, "PATCH", { expected_version: 1, name: "Nuevo" });
+    assert.equal(r.status, 200); assert.equal((await r.json()).item.version, 2);
+    r = await apiCall(`${base}/${item.id}?inventory_id=${inventory}`, user, "DELETE", { expected_version: 1 });
+    assert.equal(r.status, 409); assert.equal((await r.json()).error.code, "VERSION_CONFLICT");
+    r = await apiCall(`${base}/${item.id}?inventory_id=${inventory}`, user, "DELETE", { expected_version: 2 });
+    assert.equal(r.status, 200);
+  }
+});
+
+test("items: validación, aislamiento, permisos y métodos", async () => {
+  const base = "/api/containers/C053/items";
+  await db.prepare("INSERT INTO items (id, container_id, name, note, position, created_at, updated_at) VALUES ('existing', 'C053', 'Item', '', 0, ?1, ?1)").bind(timestamp).run();
+  for (const [path, user, method, body, status] of [
+    [`${base}?inventory_id=home-main`, "user-b", "POST", {name:"x",note:""}, 403],
+    [`${base}/existing?inventory_id=home-main`, "user-b", "PATCH", {expected_version:1,name:"x"}, 403],
+    [`${base}/existing?inventory_id=home-main`, "user-b", "DELETE", {expected_version:1}, 403],
+    [`${base}/existing?inventory_id=home-main`, "user-c", "PATCH", {expected_version:1,name:"x"}, 404],
+    [`${base}/existing?inventory_id=missing`, "user-a", "DELETE", {expected_version:1}, 404],
+    [`${base}/existing?inventory_id=other`, "user-a", "DELETE", {expected_version:1}, 404],
+    [`/api/containers/C054/items/existing?inventory_id=home-main`, "user-a", "DELETE", {expected_version:1}, 404],
+    [`${base}/missing?inventory_id=home-main`, "user-a", "DELETE", {expected_version:1}, 404],
+    [`${base}?inventory_id=home-main`, "user-a", "POST", {name:"x"}, 400],
+    [`${base}?inventory_id=home-main`, "user-a", "POST", {name:4,note:""}, 400],
+    [`${base}?inventory_id=home-main`, "user-a", "POST", {name:"x",note:"",id:"injected"}, 400],
+    [`${base}/existing?inventory_id=home-main`, "user-a", "PATCH", {expected_version:1,container_id:"C054"}, 400],
+    [`${base}/existing?inventory_id=home-main`, "user-a", "DELETE", {expected_version:"1"}, 400],
+    [`${base}?inventory_id=home-main`, "user-a", "PUT", {}, 405],
+    [`${base}/existing?inventory_id=home-main`, "user-a", "POST", {}, 405]
+  ]) assert.equal((await apiCall(path, user, method, body)).status, status, `${method} ${path} ${user}`);
+  const malformed = await mf.dispatchFetch(`http://localhost${base}?inventory_id=home-main`, { method: "POST", headers: {"Content-Type":"application/json"}, body:"{" });
+  assert.equal(malformed.status, 400);
+  assert.equal((await db.prepare("SELECT name FROM items WHERE id = 'existing'").first()).name, "Item");
+});
+
+test("items: revocación y errores SQL cierran la escritura y revierten", async () => {
+  const path = "/api/containers/C053/items?inventory_id=home-main";
+  try {
+    let r = await apiCall(path, "user-a", "POST", {name:"X",note:""}, {"x-test-revoke":"home-main"});
+    assert.equal(r.status, 404);
+  } finally { await db.prepare("INSERT INTO inventory_memberships VALUES ('home-main', 'user-a', 'owner', ?1, ?1)").bind(timestamp).run(); }
+  await db.prepare("CREATE TRIGGER test_failure BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT, 'secret SQL'); END").run();
+  const r = await apiCall(path, "user-a", "POST", {name:"X",note:""});
+  assert.equal(r.status, 500); assert.doesNotMatch(await r.text(), /secret SQL/);
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM items").first()).n, 0);
+});
+
+test("0005 conserva 53 contenedores y 50 items y añade versión", async () => {
+  const database = await mf.getD1Database("MIGRATION_DB");
+  await database.prepare("DELETE FROM items WHERE rowid > 50").run();
+  const beforeItems = (await database.prepare("SELECT * FROM items ORDER BY id").all()).results;
+  const beforeContainers = (await database.prepare("SELECT * FROM containers ORDER BY id").all()).results;
+  await migrate(database, ["0005_add_item_version.sql"]);
+  const afterItems = (await database.prepare("SELECT * FROM items ORDER BY id").all()).results;
+  assert.equal(beforeItems.length, 50); assert.equal(beforeContainers.length, 53);
+  assert.deepEqual(afterItems.map(({version,...rest}) => { assert.equal(version,1); return rest; }), beforeItems);
+  assert.deepEqual((await database.prepare("SELECT * FROM containers ORDER BY id").all()).results, beforeContainers);
+});
+
+const itemPath = "/api/containers/C053/items";
+const itemQuery = "?inventory_id=home-main";
+async function seedItem() {
+  await db.prepare(`INSERT INTO items (id, container_id, name, note, position, created_at, updated_at, version)
+    VALUES ('item-test', 'C053', 'Original', 'Note', 3, ?1, ?1, 4)`).bind(timestamp).run();
+}
+const itemRow = () => db.prepare("SELECT * FROM items WHERE id = 'item-test'").first();
+const itemCall = (method, body, path = `${itemPath}/item-test${itemQuery}`) => apiCall(path, "user-a", method, body);
+async function rejectItem(method, body, status = 400, path) {
+  const before = await itemRow();
+  const response = await itemCall(method, body, path);
+  assert.equal(response.status, status);
+  assert.deepEqual(await itemRow(), before);
+  return response;
+}
+
+for (const [first, second] of [["PATCH", "PATCH"], ["PATCH", "DELETE"], ["DELETE", "DELETE"]]) {
+  test(`items concurrencia ${first} vs ${second}`, async () => {
+    await seedItem();
+    const call = (method, name) => itemCall(method, method === "PATCH" ? {expected_version: 4, name} : {expected_version: 4});
+    const responses = await Promise.all([call(first, "First"), call(second, "Second")]);
+    const statuses = responses.map(r => r.status).sort();
+    assert.equal(statuses[0], 200);
+    assert.ok([404, 409].includes(statuses[1]));
+    if (first === "PATCH" && second === "PATCH") assert.equal(statuses[1], 409);
+    const winnerIndex = responses.findIndex(r => r.status === 200);
+    const winnerMethod = [first, second][winnerIndex];
+    const winner = (await responses[winnerIndex].json()).item;
+    const loser = await responses[1 - winnerIndex].json();
+    const row = await itemRow();
+    if (winnerMethod === "DELETE") {
+      assert.equal(row, null);
+      assert.equal(loser.error.code, "ITEM_NOT_FOUND");
+    } else {
+      assert.equal(row.version, 5);
+      assert.equal(row.name, winner.name);
+      assert.equal(loser.error.code, "VERSION_CONFLICT");
+      assert.deepEqual(loser.current_item, row);
+    }
+  });
+}
+
+for (const method of ["PATCH", "DELETE"]) {
+  for (const [label, value] of [["missing", undefined], ["zero", 0], ["negative", -1], ["decimal", 1.5], ["string", "4"], ["null", null], ["boolean", true], ["unsafe", Number.MAX_SAFE_INTEGER + 1]]) {
+    test(`items ${method} invalid expected_version ${label}`, async () => {
+      await seedItem();
+      const body = method === "PATCH" ? { name: "Changed" } : {};
+      if (value !== undefined) body.expected_version = value;
+      await rejectItem(method, body);
+    });
+  }
+}
+
+for (const query of ["", "?inventory_id=", "?inventory_id=%20", "?inventory_id=%20home-main", "?inventory_id=home-main%20", "?inventory_id=home-main&inventory_id=home-main"]) {
+  for (const method of ["POST", "PATCH", "DELETE"]) {
+    test(`items ${method} invalid inventory ${query}`, async () => {
+      await seedItem();
+      const path = `${itemPath}${method === "POST" ? "" : "/item-test"}${query}`;
+      const body = method === "POST" ? {name:"x",note:""} : method === "PATCH" ? {expected_version:4,name:"x"} : {expected_version:4};
+      await rejectItem(method, body, 400, path);
+    });
+  }
+}
+
+for (const method of ["POST", "PATCH", "DELETE"]) {
+  const path = `${itemPath}${method === "POST" ? "" : "/item-test"}${itemQuery}`;
+  for (const [label, raw] of [["empty", ""], ["null", "null"], ["array", "[]"], ["string", '"text"'], ["number", "42"], ["boolean", "true"], ["malformed", "{"]]) {
+    test(`items ${method} invalid JSON ${label}`, async () => {
+      await seedItem(); const before = await itemRow();
+      const response = await mf.dispatchFetch(`http://localhost${path}`, {method, headers:{"Content-Type":"application/json"}, body:raw});
+      assert.equal(response.status, 400); assert.deepEqual(await itemRow(), before);
+    });
+  }
+  for (const type of [null, "text/plain", "application/jsonp", "application/json; charset=utf-8"]) {
+    test(`items ${method} content type ${type}`, async () => {
+      await seedItem();
+      const body = method === "POST" ? {name:"x",note:""} : method === "PATCH" ? {expected_version:4,name:"x"} : {expected_version:4};
+      const headers = type === null ? {} : {"Content-Type":type};
+      const response = await mf.dispatchFetch(`http://localhost${path}`, {method, headers, body:JSON.stringify(body)});
+      assert.equal(response.status, type?.startsWith("application/json;") ? (method === "POST" ? 201 : 200) : 415);
+    });
+  }
+}
+
+for (const body of [{name:"",note:""}, {name:"  ",note:""}, {name:"x",note:null}, {name:"x",note:1}, {name:"x",note:"",extra:1}, ...["id","container_id","version","position","created_at","updated_at"].map(key => ({name:"x",note:"",[key]:"x"}))]) {
+  test(`items POST rejects ${JSON.stringify(body)}`, async () => { await seedItem(); await rejectItem("POST", body, 400, `${itemPath}${itemQuery}`); });
+}
+for (const body of [{expected_version:4}, {expected_version:4,name:""}, {expected_version:4,name:"  "}, ...[null, 1, false, [], {}].flatMap(value => [{expected_version:4,name:value}, {expected_version:4,note:value}]), ...["extra","container_id","id","version","position","created_at","updated_at"].map(key => ({expected_version:4,name:"x",[key]:"x"}))]) {
+  test(`items PATCH rejects ${JSON.stringify(body)}`, async () => { await seedItem(); await rejectItem("PATCH", body); });
+}
+for (const key of ["extra","name","note","container_id","id","version","position","created_at","updated_at"]) {
+  test(`items DELETE rejects ${key}`, async () => { await seedItem(); await rejectItem("DELETE", {expected_version:4,[key]:"x"}); });
+}
+
+for (const id of ["c053", "C53", "C053x", "C%30%35%33"]) {
+  test(`items invalid container ${id}`, async () => { await rejectItem("POST", {name:"x",note:""}, 400, `/api/containers/${id}/items${itemQuery}`); });
+}
+for (const id of ["%20", "item%2Dtest", "item%2Ftest"]) {
+  test(`items manipulated id ${id}`, async () => { await seedItem(); await rejectItem("DELETE", {expected_version:4}, 400, `${itemPath}/${id}${itemQuery}`); });
+}
+test("items empty id cannot delete", async () => {
+  await seedItem(); await rejectItem("DELETE", {expected_version:4}, 405, `${itemPath}/${itemQuery}`);
+});
+test("items belonging to another container or inventory are inaccessible", async () => {
+  await seedItem();
+  await db.batch([
+    db.prepare("INSERT INTO containers (number,uid,location_id,name,created_at,updated_at) VALUES (54,'other-container','home-a','Other',?1,?1)").bind(timestamp),
+    db.prepare("INSERT INTO containers (number,uid,location_id,name,created_at,updated_at) VALUES (55,'foreign-container','other-a','Foreign',?1,?1)").bind(timestamp),
+    db.prepare("INSERT INTO items (id,container_id,name,created_at,updated_at) VALUES ('foreign-item','C055','Foreign',?1,?1)").bind(timestamp)
+  ]);
+  await rejectItem("DELETE", {expected_version:4}, 404, `/api/containers/C054/items/item-test${itemQuery}`);
+  await rejectItem("DELETE", {expected_version:1}, 404, `${itemPath}/foreign-item${itemQuery}`);
+  await rejectItem("DELETE", {expected_version:1}, 404, `/api/containers/C055/items/foreign-item${itemQuery}`);
+  assert.ok(await db.prepare("SELECT id FROM items WHERE id = 'foreign-item'").first());
+});
+
+for (const [method, action] of [["POST","INSERT"], ["PATCH","UPDATE"], ["DELETE","DELETE"]]) {
+  test(`items ${method} SQL error rolls back`, async () => {
+    await seedItem(); const before = await itemRow();
+    await db.prepare(`CREATE TRIGGER test_failure AFTER ${action} ON items BEGIN SELECT RAISE(ABORT, 'private SQL failure'); END`).run();
+    const body = method === "POST" ? {name:"new",note:""} : method === "PATCH" ? {expected_version:4,name:"Changed"} : {expected_version:4};
+    const response = await itemCall(method, body, method === "POST" ? `${itemPath}${itemQuery}` : undefined);
+    assert.equal(response.status, 500); assert.doesNotMatch(await response.text(), /private|SQL/i);
+    assert.deepEqual(await itemRow(), before);
+    assert.equal((await db.prepare("SELECT count(*) AS n FROM items").first()).n, 1);
+  });
+}
+
+test("items version increments once, stale DELETE returns current item, GET exposes version", async () => {
+  await seedItem(); const before = await itemRow();
+  const patched = await itemCall("PATCH", {expected_version:4, note:"Changed"});
+  assert.equal(patched.status, 200); const current = (await patched.json()).item;
+  assert.equal(current.version, before.version + 1); assert.deepEqual(current, await itemRow());
+  const deleted = await itemCall("DELETE", {expected_version:4});
+  assert.equal(deleted.status, 409); assert.deepEqual((await deleted.json()).current_item, current);
+  const data = await authFetch("/api/data?inventory_id=home-main", "user-a");
+  assert.equal(data.status, 200); assert.deepEqual((await data.json()).items.find(item => item.id === "item-test"), current);
+});
+
+for (const [label, value] of [["zero",0], ["negative",-1], ["decimal",1.5], ["text","abc"], ["null",null], ["unsafe",Number.MAX_SAFE_INTEGER + 1]]) {
+  test(`items version SQL constraint rejects ${label}`, async () => {
+    await seedItem(); const before = await itemRow();
+    await assert.rejects(db.prepare("UPDATE items SET version = ? WHERE id = 'item-test'").bind(value).run());
+    assert.deepEqual(await itemRow(), before);
+  });
+}

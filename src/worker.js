@@ -357,6 +357,76 @@ async function moveContainer(request, env, url, id, identity) {
   }
 }
 
+async function writeItem(request, env, url, containerId, itemId, identity) {
+  const creating = itemId === null;
+  const allowed = creating ? ["POST"] : ["PATCH", "DELETE"];
+  if (!allowed.includes(request.method)) return apiError(405, "METHOD_NOT_ALLOWED", "Metodo no permitido.", { Allow: allowed.join(", ") });
+  if (!/^C[0-9]{3,}$/.test(containerId) || (!creating && (!itemId || itemId !== itemId.trim() || itemId.includes("/") || itemId.includes("%"))))
+    return apiError(400, "INVALID_ID", "Identificador no valido.");
+  const ids = url.searchParams.getAll("inventory_id");
+  if (ids.length !== 1 || !ids[0] || ids[0] !== ids[0].trim()) return apiError(400, "INVALID_INVENTORY_ID", "Se requiere exactamente un inventory_id valido.");
+  if (request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "application/json")
+    return apiError(415, "UNSUPPORTED_MEDIA_TYPE", "Se requiere Content-Type application/json.");
+  let body;
+  try { body = await request.json(); } catch { return apiError(400, "INVALID_BODY", "El body debe contener JSON valido."); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return apiError(400, "INVALID_BODY", "El body debe ser un objeto JSON.");
+  const fields = creating ? ["name", "note"] : request.method === "PATCH" ? ["expected_version", "name", "note"] : ["expected_version"];
+  const editable = ["name", "note"].filter(key => Object.hasOwn(body, key));
+  if (Object.keys(body).some(key => !fields.includes(key)) ||
+      (creating && (!Object.hasOwn(body, "name") || !Object.hasOwn(body, "note"))) ||
+      (!creating && (!Number.isSafeInteger(body.expected_version) || body.expected_version < 1)) ||
+      (request.method === "PATCH" && !editable.length) ||
+      editable.some(key => typeof body[key] !== "string") ||
+      (Object.hasOwn(body, "name") && !body.name.trim()))
+    return apiError(400, "VALIDATION_ERROR", "Campos ausentes, inesperados o con valores invalidos.");
+  const inventoryId = ids[0];
+  const columns = "id, container_id, name, note, position, created_at, updated_at, version";
+  try {
+    const access = await requireInventoryAccess(env, identity, inventoryId, "write");
+    if (access.error) return access.error;
+    const scope = `EXISTS (SELECT 1 FROM containers c JOIN locations l ON l.id = c.location_id
+      WHERE c.id = ?1 AND l.inventory_id = ?2)`;
+    const permission = `EXISTS (SELECT 1 FROM inventory_memberships WHERE inventory_id = ?2 AND user_id = ?3 AND role IN ('owner', 'editor'))`;
+    let mutation;
+    if (creating) {
+      mutation = env.DB.prepare(`INSERT INTO items (id, container_id, name, note, position, created_at, updated_at)
+        SELECT ?4, ?1, ?5, ?6, COALESCE((SELECT MAX(position) + 1 FROM items WHERE container_id = ?1), 0), ?7, ?7
+        WHERE ${scope} AND ${permission} RETURNING ${columns}`)
+        .bind(containerId, inventoryId, access.userId, crypto.randomUUID(), body.name.trim(), body.note, new Date().toISOString());
+    } else if (request.method === "PATCH") {
+      const assignments = editable.map((key, index) => `${key} = ?${index + 7}`).join(", ");
+      mutation = env.DB.prepare(`UPDATE items SET ${assignments}, updated_at = ?6, version = version + 1
+        WHERE container_id = ?1 AND id = ?4 AND version = ?5 AND ${scope} AND ${permission} RETURNING ${columns}`)
+        .bind(containerId, inventoryId, access.userId, itemId, body.expected_version, new Date().toISOString(), ...editable.map(key => key === "name" ? body[key].trim() : body[key]));
+    } else {
+      mutation = env.DB.prepare(`DELETE FROM items WHERE container_id = ?1 AND id = ?4 AND version = ?5
+        AND ${scope} AND ${permission} RETURNING ${columns}`)
+        .bind(containerId, inventoryId, access.userId, itemId, body.expected_version);
+    }
+    const [authorization, container, result, current] = await env.DB.batch([
+      env.DB.prepare("SELECT role FROM inventory_memberships WHERE inventory_id = ? AND user_id = ?").bind(inventoryId, access.userId),
+      env.DB.prepare(`SELECT c.id FROM containers c JOIN locations l ON l.id = c.location_id WHERE c.id = ? AND l.inventory_id = ?`).bind(containerId, inventoryId),
+      mutation,
+      env.DB.prepare(`SELECT ${columns} FROM items WHERE container_id = ? AND id = ? AND EXISTS
+        (SELECT 1 FROM containers c JOIN locations l ON l.id = c.location_id WHERE c.id = items.container_id AND l.inventory_id = ?)`)
+        .bind(containerId, itemId, inventoryId)
+    ]);
+    if ([authorization, container, result, current].some(r => !r.success)) throw new Error("D1 batch failed");
+    const effective = membershipAccess(access.userId, inventoryId, "write", authorization.results[0]?.role);
+    if (effective.error) return effective.error;
+    if (!container.results.length) return apiError(404, "CONTAINER_NOT_FOUND", "El contenedor no existe en ese inventario.");
+    if (result.results.length === 1) return apiJson({ item: result.results[0] }, creating ? 201 : 200);
+    if (!creating && !current.results.length) return apiError(404, "ITEM_NOT_FOUND", "El elemento no existe en ese contenedor.");
+    if (!creating) return apiJson({ error: { code: "VERSION_CONFLICT", message: "El elemento ha cambiado desde que lo leiste." }, current_item: current.results[0] }, 409);
+    throw new Error("Unexpected D1 result");
+  } catch (error) {
+    const message = String(error?.cause?.message || error?.message || "");
+    if (/(?:UNIQUE|PRIMARY KEY|FOREIGN KEY|CHECK|NOT NULL) constraint failed/.test(message))
+      return apiError(409, "ITEM_CONFLICT", "No se pudo guardar el elemento por un conflicto de integridad.");
+    return apiError(500, "INTERNAL_ERROR", "No se pudo guardar el elemento.");
+  }
+}
+
 export function createWorker(getAuthenticatedIdentity = async () => null) {
   return {
   async fetch(request, env) {
@@ -370,6 +440,9 @@ export function createWorker(getAuthenticatedIdentity = async () => null) {
       }
       if (!identity) return apiError(401, "UNAUTHENTICATED", "Autenticación requerida.");
     }
+
+    const itemRoute = url.pathname.match(/^\/api\/containers\/([^/]+)\/items(?:\/([^/]+))?$/);
+    if (itemRoute) return writeItem(request, env, url, itemRoute[1], itemRoute[2] ?? null, identity);
 
     if (url.pathname.startsWith("/api/containers/") && url.pathname.endsWith("/move")) {
       return moveContainer(request, env, url, url.pathname.slice("/api/containers/".length, -"/move".length), identity);
@@ -501,7 +574,7 @@ export function createWorker(getAuthenticatedIdentity = async () => null) {
           `
             SELECT
               i.id, i.container_id, i.name, i.note,
-              i.position, i.created_at, i.updated_at
+              i.position, i.created_at, i.updated_at, i.version
             FROM items AS i
             JOIN containers AS c ON c.id = i.container_id
             JOIN locations AS l ON l.id = c.location_id
