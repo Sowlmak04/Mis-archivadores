@@ -60,7 +60,7 @@ async function migrate(database, files) {
 
 before(async () => {
   db = await mf.getD1Database("DB");
-  await migrate(db, ["0001_initial_schema.sql", "0002_add_inventories.sql", "0003_add_container_version.sql", "0004_add_users_and_memberships.sql", "0005_add_item_version.sql"]);
+  await migrate(db, ["0001_initial_schema.sql", "0002_add_inventories.sql", "0003_add_container_version.sql", "0004_add_users_and_memberships.sql", "0005_add_item_version.sql", "0006_add_location_zone_versions.sql"]);
   await db.batch([
     ...["user-a", "user-b", "user-c"].map(id => db.prepare(
       "INSERT INTO users VALUES (?1, ?2, ?3, ?3)"
@@ -79,9 +79,9 @@ before(async () => {
     db.prepare("INSERT INTO inventory_memberships VALUES ('inventory-a', 'user-b', 'viewer', ?1, ?1)").bind(timestamp),
     db.prepare("INSERT INTO inventory_memberships VALUES ('inventory-b', 'user-b', 'editor', ?1, ?1)").bind(timestamp),
     ...[["inventory-a-location", "inventory-a"], ["inventory-b-location", "inventory-b"], ["home-a", "home-main"], ["home-b", "home-main"], ["other-a", "other"]].map(([id, inventory]) =>
-      db.prepare("INSERT INTO locations VALUES (?1, ?2, ?1, ?3, ?3)").bind(id, inventory, timestamp)),
+      db.prepare("INSERT INTO locations (id, inventory_id, name, created_at, updated_at) VALUES (?1, ?2, ?1, ?3, ?3)").bind(id, inventory, timestamp)),
     ...[["zone-a", "home-a"], ["zone-b", "home-b"]].map(([id, location]) =>
-      db.prepare("INSERT INTO zones VALUES (?1, ?2, ?1, ?3, ?3)").bind(id, location, timestamp))
+      db.prepare("INSERT INTO zones (id, location_id, name, created_at, updated_at) VALUES (?1, ?2, ?1, ?3, ?3)").bind(id, location, timestamp))
   ]);
 });
 after(async () => { await mf.dispose(); });
@@ -108,6 +108,254 @@ async function request(body = base, options = {}) {
 async function count() {
   return (await db.prepare("SELECT count(*) AS n FROM containers").first()).n;
 }
+
+async function structureRequest(path, method, body, identity = 'user-a', extra = {}) {
+  return mf.dispatchFetch(`http://localhost${path}`, {
+    method, headers: { 'Content-Type': 'application/json', 'x-test-identity': identity, ...extra },
+    body: JSON.stringify(body)
+  });
+}
+
+test('locations and zones: owner and editor create, rename and GET versions', async () => {
+  for (const [identity, inventory, parent] of [['user-a', 'home-main', 'home-a'], ['user-b', 'other', 'other-a']]) {
+    for (const [kind, body] of [['locations', { inventory_id: inventory, name: '  Nueva ubicación  ' }], ['zones', { inventory_id: inventory, location_id: parent, name: '  Nueva zona  ' }]]) {
+      const key = kind === 'locations' ? 'location' : 'zone';
+      const created = await structureRequest(`/api/${kind}`, 'POST', body, identity);
+      assert.equal(created.status, 201);
+      const row = (await created.json())[key];
+      assert.equal(row.name, body.name.trim());
+      assert.equal(row.version, 1);
+      const changed = await structureRequest(`/api/${kind}/${row.id}?inventory_id=${inventory}`, 'PATCH', { name: 'Cambio', expected_version: 1 }, identity);
+      assert.equal(changed.status, 200);
+      assert.equal((await changed.json())[key].version, 2);
+      const stale = await structureRequest(`/api/${kind}/${row.id}?inventory_id=${inventory}`, 'PATCH', { name: 'Obsoleto', expected_version: 1 }, identity);
+      assert.equal(stale.status, 409);
+      const conflict = await stale.json();
+      assert.equal(conflict.error.code, 'VERSION_CONFLICT');
+      assert.equal(conflict[`current_${key}`].name, 'Cambio');
+      const data = await mf.dispatchFetch(`http://localhost/api/data?inventory_id=${inventory}`, { headers: { 'x-test-identity': identity } });
+      assert.equal((await data.json())[kind].find(entry => entry.id === row.id).version, 2);
+    }
+  }
+});
+
+test('structure endpoints reject unauthorized, cross-inventory and missing targets', async () => {
+  const cases = [
+    ['/api/locations', 'POST', { inventory_id: 'home-main', name: 'X' }, 'user-b', 403],
+    ['/api/zones', 'POST', { inventory_id: 'home-main', location_id: 'home-a', name: 'X' }, 'user-b', 403],
+    ['/api/locations/home-a?inventory_id=home-main', 'PATCH', { name: 'X', expected_version: 1 }, 'user-b', 403],
+    ['/api/zones/zone-a?inventory_id=home-main', 'PATCH', { name: 'X', expected_version: 1 }, 'user-b', 403],
+    ['/api/zones', 'POST', { inventory_id: 'home-main', location_id: 'other-a', name: 'X' }, 'user-a', 404],
+    ['/api/locations/other-a?inventory_id=home-main', 'PATCH', { name: 'X', expected_version: 1 }, 'user-a', 404],
+    ['/api/zones/zone-a?inventory_id=other', 'PATCH', { name: 'X', expected_version: 1 }, 'user-a', 404],
+    ['/api/locations', 'POST', { inventory_id: 'home-main', name: 'X' }, 'unauthenticated', 401],
+    ['/api/locations', 'POST', { inventory_id: 'home-main', name: 'X' }, 'unknown', 403]
+  ];
+  const before = await db.batch([db.prepare('SELECT * FROM locations ORDER BY id'), db.prepare('SELECT * FROM zones ORDER BY id')]);
+  for (const [path, method, body, identity, status] of cases) assert.equal((await structureRequest(path, method, body, identity)).status, status, path);
+  const after = await db.batch([db.prepare('SELECT * FROM locations ORDER BY id'), db.prepare('SELECT * FROM zones ORDER BY id')]);
+  assert.deepEqual(after.map(r => r.results), before.map(r => r.results));
+});
+
+test('structure endpoints validate bodies, identifiers, methods and query parameters', async () => {
+  const cases = [
+    ['/api/locations', 'POST', { inventory_id: '', name: 'X' }, 400],
+    ['/api/zones', 'POST', { inventory_id: 'home-main', location_id: ' other-a', name: 'X' }, 400],
+    ['/api/locations', 'POST', { inventory_id: 'home-main', name: ' ' }, 400],
+    ['/api/locations', 'POST', { inventory_id: 'home-main', name: 'x'.repeat(61) }, 400],
+    ['/api/locations', 'POST', { inventory_id: 'home-main', name: 'X', id: 'forced' }, 400],
+    ['/api/zones/zone-a?inventory_id=home-main', 'PATCH', { name: 'X', expected_version: 0 }, 400],
+    ['/api/zones/zone-a?inventory_id=home-main', 'PATCH', { name: 'X', expected_version: 1.5 }, 400],
+    ['/api/zones/zone-a?inventory_id=home-main&inventory_id=other', 'PATCH', { name: 'X', expected_version: 1 }, 400],
+    ['/api/zones/zone-a?inventory_id=home-main&extra=x', 'PATCH', { name: 'X', expected_version: 1 }, 400],
+    ['/api/locations/home-a?inventory_id=home-main', 'PUT', {}, 405],
+    ['/api/zones', 'PATCH', {}, 405],
+    ['/api/locations/', 'PATCH', { name: 'X', expected_version: 1 }, 400]
+  ];
+  for (const [path, method, body, status] of cases) assert.equal((await structureRequest(path, method, body)).status, status, path);
+  const malformed = await mf.dispatchFetch('http://localhost/api/locations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{' });
+  assert.equal(malformed.status, 400);
+  const contentType = await mf.dispatchFetch('http://localhost/api/locations', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '{}' });
+  assert.equal(contentType.status, 415);
+});
+
+test('structure writes honor revocation before batch', async () => {
+  const before = await db.prepare('SELECT COUNT(*) AS n FROM locations').first();
+  const response = await structureRequest('/api/locations', 'POST', { inventory_id: 'home-main', name: 'No' }, 'user-a', { 'x-test-revoke': 'home-main' });
+  assert.equal(response.status, 404);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM locations').first()).n, before.n);
+  await db.prepare("INSERT INTO inventory_memberships VALUES ('home-main', 'user-a', 'owner', ?1, ?1)").bind(timestamp).run();
+});
+
+test('concurrent structure renames have one winner and preserve inventory data', async () => {
+  for (const [kind, id] of [['locations', 'home-a'], ['zones', 'zone-a']]) {
+    const table = kind;
+    const original = await db.prepare(`SELECT * FROM ${table} WHERE id = ?`).bind(id).first();
+    const children = await db.batch([db.prepare('SELECT * FROM containers ORDER BY number'), db.prepare('SELECT * FROM items ORDER BY id')]);
+    const url = `/api/${kind}/${id}?inventory_id=home-main`;
+    const responses = await Promise.all(['Adri', 'Laura'].map(name => structureRequest(url, 'PATCH', { name, expected_version: original.version })));
+    assert.deepEqual(responses.map(r => r.status).sort(), [200, 409]);
+    const current = await db.prepare(`SELECT * FROM ${table} WHERE id = ?`).bind(id).first();
+    assert.equal(current.version, original.version + 1);
+    assert.ok(['Adri', 'Laura'].includes(current.name));
+    const after = await db.batch([db.prepare('SELECT * FROM containers ORDER BY number'), db.prepare('SELECT * FROM items ORDER BY id')]);
+    assert.deepEqual(after.map(r => r.results), children.map(r => r.results));
+  }
+});
+
+async function deletionFixture() {
+  await db.batch([
+    db.prepare("DELETE FROM zones WHERE id IN ('delete-zone','delete-zone-empty','delete-zone-only')"),
+    db.prepare("DELETE FROM locations WHERE id IN ('delete-loc','delete-empty','delete-zones')"),
+    db.prepare("INSERT INTO locations (id,inventory_id,name,created_at,updated_at) VALUES ('delete-loc','home-main','Casa',?1,?1), ('delete-empty','home-main','Vacía',?1,?1), ('delete-zones','home-main','Zonas',?1,?1)").bind(timestamp),
+    db.prepare("INSERT INTO zones (id,location_id,name,created_at,updated_at) VALUES ('delete-zone','delete-loc','Zona',?1,?1), ('delete-zone-empty','delete-loc','Vacía',?1,?1), ('delete-zone-only','delete-zones','Zona',?1,?1)").bind(timestamp),
+    db.prepare("UPDATE containers SET location_id='delete-loc', zone_id='delete-zone', version=3 WHERE id='C053'"),
+    db.prepare("INSERT INTO items (id,container_id,name,note,position,created_at,updated_at) VALUES ('delete-item','C053','Objeto','nota',0,?1,?1)").bind(timestamp),
+    db.prepare("INSERT INTO item_photos (id,item_id,object_key,created_at) VALUES ('delete-photo','delete-item','key',?1)").bind(timestamp)
+  ]);
+}
+async function deletionSnapshot() {
+  const tables = ['inventories', 'locations', 'zones', 'containers', 'items', 'item_photos', 'users', 'user_identities', 'inventory_memberships'];
+  const results = await db.batch(tables.map(table => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`)));
+  return Object.fromEntries(tables.map((table, i) => [table, results[i].results]));
+}
+async function deleteStructureCall(kind, id, body, identity = 'user-a', extra = {}) {
+  return structureRequest(`/api/${kind}/${id}?inventory_id=home-main`, 'DELETE', body, identity, extra);
+}
+const confirmedContainer = [{ id: 'C053', version: 3 }];
+
+test('safe DELETE preserves full inventory and relocates occupied zone contents', async () => {
+  await deletionFixture();
+  const before = await deletionSnapshot();
+  const response = await deleteStructureCall('zones', 'delete-zone', { expected_version: 1, expected_containers: confirmedContainer });
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  assert.deepEqual(payload.moved_containers, [{ id: 'C053', version: 4 }]);
+  const after = await deletionSnapshot();
+  const expected = structuredClone(before);
+  expected.zones = expected.zones.filter(z => z.id !== 'delete-zone');
+  const container = expected.containers.find(c => c.id === 'C053');
+  container.zone_id = null; container.version = 4;
+  container.updated_at = after.containers.find(c => c.id === 'C053').updated_at;
+  assert.notEqual(container.updated_at, timestamp);
+  assert.deepEqual(after, expected);
+  assert.deepEqual((await db.prepare('PRAGMA foreign_key_check').all()).results, []);
+});
+
+test('safe DELETE accepts empty zones and locations and blocks occupied locations', async () => {
+  await deletionFixture();
+  for (const id of ['delete-loc', 'delete-zones']) {
+    const before = await deletionSnapshot();
+    const response = await deleteStructureCall('locations', id, { expected_version: 1 });
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).error.code, 'LOCATION_NOT_EMPTY');
+    assert.deepEqual(await deletionSnapshot(), before);
+  }
+  let before = await deletionSnapshot();
+  let response = await deleteStructureCall('zones', 'delete-zone-empty', { expected_version: 1, expected_containers: [] });
+  assert.equal(response.status, 200);
+  before.zones = before.zones.filter(z => z.id !== 'delete-zone-empty');
+  assert.deepEqual(await deletionSnapshot(), before);
+  before = await deletionSnapshot();
+  response = await deleteStructureCall('locations', 'delete-empty', { expected_version: 1 });
+  assert.equal(response.status, 200);
+  before.locations = before.locations.filter(l => l.id !== 'delete-empty');
+  assert.deepEqual(await deletionSnapshot(), before);
+  assert.deepEqual((await db.prepare('PRAGMA foreign_key_check').all()).results, []);
+});
+
+test('safe DELETE rejects stale, incomplete, extra and duplicate confirmations without changes', async () => {
+  await deletionFixture();
+  const cases = [
+    [{ expected_version: 2, expected_containers: confirmedContainer }, 409, 'VERSION_CONFLICT'],
+    [{ expected_version: 1, expected_containers: [] }, 409, 'CONTAINERS_CONFLICT'],
+    [{ expected_version: 1, expected_containers: [...confirmedContainer, { id: 'C054', version: 1 }] }, 409, 'CONTAINERS_CONFLICT'],
+    [{ expected_version: 1, expected_containers: [{ id: 'C053', version: 2 }] }, 409, 'CONTAINERS_CONFLICT'],
+    [{ expected_version: 1, expected_containers: [...confirmedContainer, ...confirmedContainer] }, 400, 'VALIDATION_ERROR'],
+    [{ expected_version: 1, expected_containers: [{ id: 'C053', version: 3, extra: 1 }] }, 400, 'VALIDATION_ERROR']
+  ];
+  for (const [body, status, code] of cases) {
+    const before = await deletionSnapshot();
+    const response = await deleteStructureCall('zones', 'delete-zone', body);
+    assert.equal(response.status, status);
+    assert.equal((await response.json()).error.code, code);
+    assert.deepEqual(await deletionSnapshot(), before);
+    assert.deepEqual((await db.prepare('PRAGMA foreign_key_check').all()).results, []);
+  }
+  const before = await deletionSnapshot();
+  const response = await deleteStructureCall('locations', 'delete-loc', { expected_version: 2 });
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).error.code, 'VERSION_CONFLICT');
+  assert.deepEqual(await deletionSnapshot(), before);
+});
+
+test('safe DELETE enforces roles, inventory scope and revocation without data disclosure', async () => {
+  await deletionFixture();
+  for (const [kind, id, body] of [['locations', 'delete-empty', { expected_version: 1 }], ['zones', 'delete-zone', { expected_version: 1, expected_containers: confirmedContainer }]]) {
+    const before = await deletionSnapshot();
+    assert.equal((await deleteStructureCall(kind, id, body, 'user-b')).status, 403);
+    const foreign = await structureRequest(`/api/${kind}/${id}?inventory_id=other`, 'DELETE', body, 'user-a');
+    assert.equal(foreign.status, 404);
+    assert.doesNotMatch(JSON.stringify(await foreign.json()), /delete-item|C053|uid|Casa/);
+    assert.deepEqual(await deletionSnapshot(), before);
+  }
+  const before = await deletionSnapshot();
+  const response = await deleteStructureCall('zones', 'delete-zone', { expected_version: 1, expected_containers: confirmedContainer }, 'user-a', { 'x-test-revoke': 'home-main' });
+  assert.equal(response.status, 404);
+  await db.prepare("INSERT INTO inventory_memberships VALUES ('home-main', 'user-a', 'owner', ?1, ?1)").bind(timestamp).run();
+  assert.deepEqual(await deletionSnapshot(), before);
+});
+
+test('safe DELETE concurrent zone requests have one winner and do not cascade', async () => {
+  await deletionFixture();
+  const responses = await Promise.all([1, 2].map(() => deleteStructureCall('zones', 'delete-zone', { expected_version: 1, expected_containers: confirmedContainer })));
+  assert.deepEqual(responses.map(r => r.status).sort(), [200, 404]);
+  assert.equal((await db.prepare("SELECT version FROM containers WHERE id = 'C053'").first()).version, 4);
+  assert.ok(await db.prepare("SELECT id FROM items WHERE id = 'delete-item'").first());
+  assert.ok(await db.prepare("SELECT id FROM item_photos WHERE id = 'delete-photo'").first());
+  assert.deepEqual((await db.prepare('PRAGMA foreign_key_check').all()).results, []);
+});
+
+test('safe DELETE rolls back when update or delete fails', async () => {
+  await deletionFixture();
+  await db.prepare("UPDATE containers SET version = ? WHERE id = 'C053'").bind(Number.MAX_SAFE_INTEGER).run();
+  let before = await deletionSnapshot();
+  let response = await deleteStructureCall('zones', 'delete-zone', { expected_version: 1, expected_containers: [{ id: 'C053', version: Number.MAX_SAFE_INTEGER }] });
+  assert.equal(response.status, 409);
+  assert.deepEqual(await deletionSnapshot(), before);
+  await db.prepare("UPDATE containers SET version = 3 WHERE id = 'C053'").run();
+  await db.prepare("CREATE TRIGGER test_failure BEFORE DELETE ON zones BEGIN SELECT RAISE(ABORT, 'injected'); END").run();
+  before = await deletionSnapshot();
+  response = await deleteStructureCall('zones', 'delete-zone', { expected_version: 1, expected_containers: confirmedContainer });
+  assert.equal(response.status, 500);
+  assert.deepEqual(await deletionSnapshot(), before);
+  assert.deepEqual((await db.prepare('PRAGMA foreign_key_check').all()).results, []);
+});
+
+test('safe DELETE final assertion rolls back a silently ignored DELETE', async () => {
+  await deletionFixture();
+  await db.prepare("CREATE TRIGGER test_failure BEFORE DELETE ON zones BEGIN SELECT RAISE(IGNORE); END").run();
+  const before = await deletionSnapshot();
+  const response = await deleteStructureCall('zones', 'delete-zone', { expected_version: 1, expected_containers: confirmedContainer });
+  assert.equal(response.status, 409);
+  assert.deepEqual(await deletionSnapshot(), before);
+  assert.deepEqual((await db.prepare('PRAGMA foreign_key_check').all()).results, []);
+});
+
+test('editor can delete empty location and occupied zone within their inventory', async () => {
+  await db.batch([
+    db.prepare("INSERT INTO locations (id,inventory_id,name,created_at,updated_at) VALUES ('editor-delete','other','Editar',?1,?1), ('editor-empty','other','Vacía',?1,?1)").bind(timestamp),
+    db.prepare("INSERT INTO zones (id,location_id,name,created_at,updated_at) VALUES ('editor-zone','editor-delete','Zona',?1,?1)").bind(timestamp),
+    db.prepare("UPDATE containers SET location_id='editor-delete',zone_id='editor-zone',version=3 WHERE id='C053'")
+  ]);
+  const body = { expected_version: 1, expected_containers: confirmedContainer };
+  let response = await structureRequest('/api/zones/editor-zone?inventory_id=other', 'DELETE', body, 'user-b');
+  assert.equal(response.status, 200);
+  response = await structureRequest('/api/locations/editor-empty?inventory_id=other', 'DELETE', { expected_version: 1 }, 'user-b');
+  assert.equal(response.status, 200);
+  assert.equal((await db.prepare("SELECT zone_id FROM containers WHERE id='C053'").first()).zone_id, null);
+  assert.deepEqual((await db.prepare('PRAGMA foreign_key_check').all()).results, []);
+});
 async function expectError(body, status, code, options) {
   const previous = await count();
   const response = await request(body, options);
@@ -531,7 +779,7 @@ for (const [location, zone, status, code] of [
   test(`move invalid destination ${location}/${zone}`, () => moveError({ expected_version: 1, location_id: location, zone_id: zone }, status, code));
 }
 test("move treats zone in another inventory as not found", async () => {
-  await db.prepare("INSERT INTO zones VALUES ('other-zone', 'other-a', 'Other', ?1, ?1)").bind(timestamp).run();
+  await db.prepare("INSERT INTO zones (id, location_id, name, created_at, updated_at) VALUES ('other-zone', 'other-a', 'Other', ?1, ?1)").bind(timestamp).run();
   try { await moveError({ expected_version: 1, location_id: "home-a", zone_id: "other-zone" }, 404, "ZONE_NOT_FOUND"); }
   finally { await db.prepare("DELETE FROM zones WHERE id = 'other-zone'").run(); }
 });
@@ -687,7 +935,7 @@ test("0004 conserva toda la estructura y datos anteriores", async () => {
 });
 
 test("identificadores ajenos no permiten cruzar inventarios", async () => {
-  await db.prepare("INSERT INTO zones VALUES ('foreign-zone', 'other-a', 'Foreign', ?1, ?1)").bind(timestamp).run();
+  await db.prepare("INSERT INTO zones (id, location_id, name, created_at, updated_at) VALUES ('foreign-zone', 'other-a', 'Foreign', ?1, ?1)").bind(timestamp).run();
   try {
     const create = { inventory_id: "inventory-a", uid: "foreign-location", location_id: "other-a", zone_id: null, name: "A", type: "", note: "" };
     let response = await apiCall("/api/containers", "user-a", "POST", create);

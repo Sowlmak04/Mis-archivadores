@@ -42,7 +42,7 @@ button { cursor: pointer; }
   width: min(100%, 760px);
   margin: 0 auto;
   min-height: 100dvh;
-  padding-bottom: calc(94px + var(--safe-bottom));
+  padding-bottom: calc(116px + var(--safe-bottom));
 }
 
 .topbar {
@@ -949,3 +949,12 @@ html[data-theme="dark"] .search-input { background:var(--surface-solid); }
 .structure-body .zone-editor-list { margin-top:12px; }
 
 .load-status:not([hidden]) { padding: 12px 20px; background: #fff3cd; color: #503b00; font-size: 0.9rem; line-height: 1.4; }
+
+/* Panels in the structure editor remain visible below the sticky header. */
+.structure-panel { margin-bottom: 16px; }
+.structure-panel:focus { outline: 2px solid var(--accent); outline-offset: 3px; }
+.confirm-danger-button {
+  border: 0; border-radius: 16px; min-height: 48px; padding: 0 17px;
+  font-weight: 750; background: #b42318; color: #fff;
+}
+.confirm-danger-button:disabled { opacity: .6; }

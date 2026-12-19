@@ -66,6 +66,151 @@ function membershipAccess(userId, inventoryId, permission, role) {
   return { userId, inventoryId, role };
 }
 
+async function deleteStructure(request, env, url, kind, id, identity) {
+  const validId = value => typeof value === "string" && value.length > 0 && value === value.trim() && !value.includes("/") && !value.includes("%");
+  const ids = url.searchParams.getAll("inventory_id");
+  if (!validId(id)) return apiError(400, "VALIDATION_ERROR", "Identificador inválido.");
+  if (ids.length !== 1 || !validId(ids[0]) || url.searchParams.size !== 1) return apiError(400, "INVALID_INVENTORY_ID", "El inventario no es válido.");
+  if (request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "application/json") return apiError(415, "UNSUPPORTED_MEDIA_TYPE", "Se requiere Content-Type application/json.");
+  let body;
+  try { body = await request.json(); } catch { return apiError(400, "INVALID_BODY", "El body debe contener JSON válido."); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return apiError(400, "INVALID_BODY", "El body debe ser un objeto JSON.");
+  const fields = kind === "location" ? ["expected_version"] : ["expected_version", "expected_containers"];
+  const validVersion = value => Number.isSafeInteger(value) && value >= 1;
+  if (fields.some(k => !Object.hasOwn(body, k)) || Object.keys(body).some(k => !fields.includes(k)) || !validVersion(body.expected_version) ||
+      (kind === "zone" && (!Array.isArray(body.expected_containers) || body.expected_containers.some(c =>
+        !c || typeof c !== "object" || Array.isArray(c) || Object.keys(c).length !== 2 || !/^C[0-9]{3,}$/.test(c.id) || !validVersion(c.version)) ||
+        new Set(body.expected_containers.map(c => c.id)).size !== body.expected_containers.length))) {
+    return apiError(400, "VALIDATION_ERROR", "Campos ausentes, inesperados o con valores inválidos.");
+  }
+  const inventoryId = ids[0];
+  let access;
+  try {
+    access = await requireInventoryAccess(env, identity, inventoryId, "write");
+    if (access.error) return access.error;
+    const permission = "EXISTS (SELECT 1 FROM inventory_memberships WHERE inventory_id = ?1 AND user_id = ?2 AND role IN ('owner', 'editor'))";
+    if (kind === "location") {
+      const [authorization, deleted, current] = await env.DB.batch([
+        env.DB.prepare("SELECT role FROM inventory_memberships WHERE inventory_id = ? AND user_id = ?").bind(inventoryId, access.userId),
+        env.DB.prepare(`DELETE FROM locations WHERE inventory_id = ?1 AND id = ?3 AND version = ?4 AND ${permission}
+          AND NOT EXISTS (SELECT 1 FROM zones WHERE location_id = locations.id)
+          AND NOT EXISTS (SELECT 1 FROM containers WHERE location_id = locations.id) RETURNING id`)
+          .bind(inventoryId, access.userId, id, body.expected_version),
+        env.DB.prepare(`SELECT id, version, EXISTS(SELECT 1 FROM zones WHERE location_id = locations.id) AS has_zones,
+          EXISTS(SELECT 1 FROM containers WHERE location_id = locations.id) AS has_containers
+          FROM locations WHERE inventory_id = ?1 AND id = ?2`).bind(inventoryId, id)
+      ]);
+      if ([authorization, deleted, current].some(r => !r.success)) throw new Error("D1 batch failed");
+      const effective = membershipAccess(access.userId, inventoryId, "write", authorization.results[0]?.role);
+      if (effective.error) return effective.error;
+      if (deleted.results.length === 1) return apiJson({ deleted: id });
+      const row = current.results[0];
+      if (!row) return apiError(404, "LOCATION_NOT_FOUND", "La ubicación no existe en ese inventario.");
+      if (row.version !== body.expected_version) return apiError(409, "VERSION_CONFLICT", "La ubicación ha cambiado.");
+      return apiError(409, "LOCATION_NOT_EMPTY", "La ubicación contiene zonas o contenedores.");
+    }
+    const list = JSON.stringify(body.expected_containers);
+    const guard = `EXISTS (SELECT 1 FROM zones z JOIN locations l ON l.id = z.location_id
+      WHERE z.id = ?3 AND z.version = ?4 AND l.inventory_id = ?1) AND ${permission}
+      AND NOT EXISTS (SELECT 1 FROM containers c WHERE c.zone_id = ?3 AND NOT EXISTS
+        (SELECT 1 FROM json_each(?5) e WHERE json_extract(e.value, '$.id') = c.id AND json_extract(e.value, '$.version') = c.version))
+      AND NOT EXISTS (SELECT 1 FROM json_each(?5) e WHERE NOT EXISTS
+        (SELECT 1 FROM containers c WHERE c.zone_id = ?3 AND c.id = json_extract(e.value, '$.id') AND c.version = json_extract(e.value, '$.version')))`;
+    const results = await env.DB.batch([
+      env.DB.prepare(`SELECT CASE WHEN ${guard} THEN 1 ELSE abs(-9223372036854775808) END`).bind(inventoryId, access.userId, id, body.expected_version, list),
+      env.DB.prepare("UPDATE containers SET zone_id = NULL, version = version + 1, updated_at = ? WHERE zone_id = ? RETURNING id, version").bind(new Date().toISOString(), id),
+      env.DB.prepare(`DELETE FROM zones WHERE id = ?3 AND version = ?4 AND ${permission}
+        AND EXISTS (SELECT 1 FROM locations l WHERE l.id = zones.location_id AND l.inventory_id = ?1)
+        AND NOT EXISTS (SELECT 1 FROM containers WHERE zone_id = zones.id) RETURNING id`)
+        .bind(inventoryId, access.userId, id, body.expected_version),
+      env.DB.prepare("SELECT CASE WHEN changes() = 1 THEN 1 ELSE abs(-9223372036854775808) END")
+    ]);
+    if (results.some(r => !r.success) || results[2].results.length !== 1) throw new Error("D1 batch failed");
+    return apiJson({ deleted: id, moved_containers: results[1].results });
+  } catch (error) {
+    const message = String(error?.cause?.message || error?.message || "");
+    // The failed batch has already rolled back. Recheck access before any scoped diagnostics.
+    if (kind === "zone" && access && /integer overflow/i.test(message)) {
+      try {
+        const effective = await requireInventoryAccess(env, identity, inventoryId, "write");
+        if (effective.error) return effective.error;
+        const row = await env.DB.prepare(`SELECT z.version FROM zones z JOIN locations l ON l.id = z.location_id
+          WHERE z.id = ? AND l.inventory_id = ?`).bind(id, inventoryId).first();
+        if (!row) return apiError(404, "ZONE_NOT_FOUND", "La zona no existe en ese inventario.");
+        if (row.version !== body.expected_version) return apiError(409, "VERSION_CONFLICT", "La zona ha cambiado.");
+        return apiError(409, "CONTAINERS_CONFLICT", "Los contenedores de la zona han cambiado; recarga el inventario.");
+      } catch { return apiError(500, "INTERNAL_ERROR", "No se pudo eliminar la zona."); }
+    }
+    if (/(?:UNIQUE|PRIMARY KEY|FOREIGN KEY|CHECK|NOT NULL) constraint failed/i.test(message)) return apiError(409, "STRUCTURE_CONFLICT", "Conflicto de integridad.");
+    return apiError(500, "INTERNAL_ERROR", "No se pudo eliminar el recurso.");
+  }
+}
+
+async function writeStructure(request, env, url, kind, id, identity) {
+  const creating = id === null;
+  const method = creating ? "POST" : "PATCH";
+  if (request.method !== method) return apiError(405, "METHOD_NOT_ALLOWED", `Solo se permite el método ${method}.`, { Allow: method });
+  const validId = value => typeof value === "string" && value.length > 0 && value === value.trim() && !value.includes("/") && !value.includes("%");
+  if (!creating && !validId(id)) return apiError(400, "VALIDATION_ERROR", "Identificador inválido.");
+  const inventoryIds = url.searchParams.getAll("inventory_id");
+  if (creating ? inventoryIds.length !== 0 : inventoryIds.length !== 1 || !validId(inventoryIds[0])) {
+    return apiError(400, "INVALID_INVENTORY_ID", "El inventario no es válido.");
+  }
+  if (url.searchParams.size !== (creating ? 0 : 1)) return apiError(400, "VALIDATION_ERROR", "Parámetros inesperados.");
+  if (request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
+    return apiError(415, "UNSUPPORTED_MEDIA_TYPE", "Se requiere Content-Type application/json.");
+  }
+  let body;
+  try { body = await request.json(); } catch { return apiError(400, "INVALID_BODY", "El body debe contener JSON válido."); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return apiError(400, "INVALID_BODY", "El body debe ser un objeto JSON.");
+  const fields = creating ? (kind === "zone" ? ["inventory_id", "location_id", "name"] : ["inventory_id", "name"]) : ["expected_version", "name"];
+  if (fields.some(k => !Object.hasOwn(body, k)) || Object.keys(body).some(k => !fields.includes(k)) ||
+      typeof body.name !== "string" || !body.name.trim() || body.name.trim().length > 60 ||
+      (creating && (!validId(body.inventory_id) || (kind === "zone" && !validId(body.location_id)))) ||
+      (!creating && (!Number.isSafeInteger(body.expected_version) || body.expected_version < 1))) {
+    return apiError(400, "VALIDATION_ERROR", "Campos ausentes, inesperados o con valores inválidos.");
+  }
+  const inventoryId = creating ? body.inventory_id : inventoryIds[0];
+  const table = kind === "location" ? "locations" : "zones";
+  const columns = kind === "location" ? "id, inventory_id, name, created_at, updated_at, version" : "id, location_id, name, created_at, updated_at, version";
+  const scope = kind === "location" ? `${table}.inventory_id = ?1` : `EXISTS (SELECT 1 FROM locations l WHERE l.id = ${table}.location_id AND l.inventory_id = ?1)`;
+  try {
+    const access = await requireInventoryAccess(env, identity, inventoryId, "write");
+    if (access.error) return access.error;
+    const timestamp = new Date().toISOString();
+    const rowId = creating ? crypto.randomUUID() : id;
+    const permission = "EXISTS (SELECT 1 FROM inventory_memberships WHERE inventory_id = ?1 AND user_id = ?2 AND role IN ('owner', 'editor'))";
+    const mutation = creating
+      ? env.DB.prepare(kind === "location" ? `INSERT INTO locations (id, inventory_id, name, created_at, updated_at)
+          SELECT ?3, ?1, ?4, ?5, ?5 WHERE EXISTS (SELECT 1 FROM inventories WHERE id = ?1) AND ${permission} RETURNING ${columns}`
+        : `INSERT INTO zones (id, location_id, name, created_at, updated_at)
+          SELECT ?3, ?6, ?4, ?5, ?5 WHERE EXISTS (SELECT 1 FROM locations WHERE id = ?6 AND inventory_id = ?1) AND ${permission} RETURNING ${columns}`)
+        .bind(...(kind === "location" ? [inventoryId, access.userId, rowId, body.name.trim(), timestamp] : [inventoryId, access.userId, rowId, body.name.trim(), timestamp, body.location_id]))
+      : env.DB.prepare(`UPDATE ${table} SET name = ?4, updated_at = ?5, version = version + 1
+          WHERE ${scope} AND id = ?3 AND version = ?6 AND ${permission} RETURNING ${columns}`)
+        .bind(inventoryId, access.userId, rowId, body.name.trim(), timestamp, body.expected_version);
+    const [authorization, parent, changed, current] = await env.DB.batch([
+      env.DB.prepare("SELECT role FROM inventory_memberships WHERE inventory_id = ? AND user_id = ?").bind(inventoryId, access.userId),
+      env.DB.prepare(kind === "zone" && creating ? "SELECT id FROM locations WHERE id = ? AND inventory_id = ?" : "SELECT id FROM inventories WHERE id = ?")
+        .bind(...(kind === "zone" && creating ? [body.location_id, inventoryId] : [inventoryId])),
+      mutation,
+      env.DB.prepare(`SELECT ${columns} FROM ${table} WHERE ${scope} AND id = ?2`).bind(inventoryId, rowId)
+    ]);
+    if ([authorization, parent, changed, current].some(result => !result.success)) throw new Error("D1 batch failed");
+    const effective = membershipAccess(access.userId, inventoryId, "write", authorization.results[0]?.role);
+    if (effective.error) return effective.error;
+    if (!parent.results.length) return apiError(404, kind === "zone" && creating ? "LOCATION_NOT_FOUND" : "INVENTORY_NOT_FOUND", "No se encontró el recurso.");
+    if (changed.results.length === 1) return apiJson({ [kind]: changed.results[0] }, creating ? 201 : 200);
+    if (!creating && !current.results.length) return apiError(404, kind === "location" ? "LOCATION_NOT_FOUND" : "ZONE_NOT_FOUND", "No se encontró el recurso.");
+    if (!creating) return apiJson({ error: { code: "VERSION_CONFLICT", message: "El recurso ha cambiado desde que lo leíste." }, [`current_${kind}`]: current.results[0] }, 409);
+    throw new Error("Unexpected insertion result");
+  } catch (error) {
+    const message = String(error?.cause?.message || error?.message || "");
+    if (/(?:UNIQUE|PRIMARY KEY|FOREIGN KEY|CHECK|NOT NULL) constraint failed/.test(message)) return apiError(409, "STRUCTURE_CONFLICT", "Conflicto de integridad.");
+    return apiError(500, "INTERNAL_ERROR", "No se pudo guardar el recurso.");
+  }
+}
+
 async function createContainer(request, env, identity) {
   if (request.method !== "POST") {
     return apiError(405, "METHOD_NOT_ALLOWED", "Solo se permite el método POST.", { Allow: "POST" });
@@ -436,13 +581,21 @@ export function createWorker(getAuthenticatedIdentity = async () => null) {
   async fetch(request, env) {
     const url = new URL(request.url);
     let identity = null;
-    if (url.pathname === "/api/data" || url.pathname === "/api/containers" || url.pathname.startsWith("/api/containers/")) {
+    if (url.pathname === "/api/data" || url.pathname === "/api/containers" || url.pathname.startsWith("/api/containers/") || /^\/api\/(locations|zones)(?:\/|$)/.test(url.pathname)) {
       try {
         identity = await getAuthenticatedIdentity(request, env);
       } catch {
         return apiError(401, "UNAUTHENTICATED", "Autenticación requerida.");
       }
       if (!identity) return apiError(401, "UNAUTHENTICATED", "Autenticación requerida.");
+    }
+
+    const structureRoute = url.pathname.match(/^\/api\/(locations|zones)(?:\/([^/]*))?$/);
+    if (structureRoute) {
+      const kind = structureRoute[1] === "locations" ? "location" : "zone";
+      const id = structureRoute[2] ?? null;
+      if (request.method === "DELETE" && id !== null) return deleteStructure(request, env, url, kind, id, identity);
+      return writeStructure(request, env, url, kind, id, identity);
     }
 
     const itemRoute = url.pathname.match(/^\/api\/containers\/([^/]+)\/items(?:\/([^/]+))?$/);
@@ -555,13 +708,13 @@ export function createWorker(getAuthenticatedIdentity = async () => null) {
 
         const queries = [
           `
-            SELECT id, inventory_id, name, created_at, updated_at
+            SELECT id, inventory_id, name, created_at, updated_at, version
             FROM locations
             WHERE inventory_id = ?1
           `,
           `
             SELECT
-              z.id, z.location_id, z.name, z.created_at, z.updated_at
+              z.id, z.location_id, z.name, z.created_at, z.updated_at, z.version
             FROM zones AS z
             JOIN locations AS l ON l.id = z.location_id
             WHERE l.inventory_id = ?1

@@ -153,6 +153,7 @@ function loadData() {
 // El almacenamiento anterior solo se consulta como fallback de lectura.
 let data = clone(EMPTY_DATA);
 let loadState = "loading";
+let structureRole = null;
 
 function adaptRemoteData(payload) {
   for (const key of ["locations", "zones", "containers", "items", "item_photos"]) {
@@ -184,7 +185,8 @@ async function loadInventory(fetchInventory, loadLegacy) {
     const response = await fetchInventory("/api/data?inventory_id=home-main");
     if ([401, 403, 404].includes(response.status)) return { state: "denied", status: response.status, data: clone(EMPTY_DATA) };
     if (!response.ok) throw new Error("Request failed");
-    return { state: "remote", data: adaptRemoteData(await response.json()) };
+    const payload = await response.json();
+    return { state: "remote", data: adaptRemoteData(payload), role: payload.role ?? payload.inventory?.role ?? null };
   } catch {
     try { return { state: "fallback", data: loadLegacy() }; }
     catch { return { state: "unavailable", data: clone(EMPTY_DATA) }; }
@@ -367,9 +369,9 @@ async function importBackup(file) {
 
   const confirmed = window.confirm(
     `Se sustituirán los datos actuales por el contenido de este archivo.\n\n` +
-    `${imported.locations.length} ubicaciones · ` +
-    `${imported.zones.length} zonas · ` +
-    `${imported.containers.length} contenedores\n\n` +
+    `${countLabel(imported.locations.length, "ubicación", "ubicaciones")} · ` +
+    `${countLabel(imported.zones.length, "zona", "zonas")} · ` +
+    `${countLabel(imported.containers.length, "contenedor", "contenedores")}\n\n` +
     `Esta acción no se puede deshacer salvo que antes hayas exportado una copia.`
   );
 
@@ -474,7 +476,7 @@ function homeView() {
     <section class="hero hero-compact">
       <div class="hero-compact-copy">
         <p class="hero-kicker">Índice</p>
-        <p class="hero-summary">${counts.containers} contenedores · ${counts.items} referencias</p>
+        <p class="hero-summary">${countLabel(counts.containers, "contenedor", "contenedores")} · ${countLabel(counts.items, "referencia", "referencias")}</p>
       </div>
     </section>
     ${counts.locations ? `
@@ -485,7 +487,7 @@ function homeView() {
           const zones = data.zones.filter(z => z.locationId === loc.id).length;
           return `<button class="card" data-location="${loc.id}">
             <div class="card-icon">${uiIcon("home")}</div><h3>${escapeHTML(loc.name)}</h3>
-            <p>${zones ? `${zones} zonas · ` : ""}${count} contenedores</p>
+            <p>${zones ? `${countLabel(zones, "zona", "zonas")} · ` : ""}${countLabel(count, "contenedor", "contenedores")}</p>
           </button>`;
         }).join("")}
       </section>` : `
@@ -546,7 +548,7 @@ function locationView(locationId) {
           const count = containers.filter(c => c.zoneId === zone.id).length;
           return `<button class="list-row" data-zone="${zone.id}">
             <div class="row-icon">${uiIcon("zone")}</div>
-            <div class="row-copy"><strong>${escapeHTML(zone.name)}</strong><small>${count} contenedores</small></div>
+            <div class="row-copy"><strong>${escapeHTML(zone.name)}</strong><small>${countLabel(count, "contenedor", "contenedores")}</small></div>
             <span class="chevron">›</span>
           </button>`;
         }).join("")}
@@ -555,7 +557,7 @@ function locationView(locationId) {
 
       <div class="section-title ${zones.length ? "section-spaced" : ""}">
         <h2>Sin zona</h2>
-        <span>${directContainers.length} contenedores</span>
+        <span>${countLabel(directContainers.length, "contenedor", "contenedores")}</span>
       </div>
       <section class="list">
         ${directContainers.length ? directContainers.map(containerRow).join("") : `<div class="empty"><strong>Sin contenedores</strong>Añade aquí el primer archivador, caja, cajón u otro elemento que quieras indexar.</div>`}
@@ -590,7 +592,7 @@ function zoneView(zoneId) {
 
     <div class="section-title">
       <h2>Contenido</h2>
-      <span>${containers.length} contenedores</span>
+      <span>${countLabel(containers.length, "contenedor", "contenedores")}</span>
     </div>
 
     <section class="list">
@@ -986,11 +988,143 @@ function searchView() {
 }
 
 
+function countLabel(count, singular, plural) {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+let structurePending = false;
+let structureNeedsReload = false;
+let structureConfirmation = null;
+let structurePanelTrigger = null;
+
+function structureCanWrite() {
+  return loadState === "remote" && !structureNeedsReload && structureRole !== "viewer" && structureRole !== "denied";
+}
+
+function updateStructureControls() {
+  app.querySelectorAll("#locationForm input, #locationForm button, [data-add-zone] input, [data-add-zone] button, [data-rename-location], [data-delete-location], [data-rename-zone], [data-delete-zone], [data-confirm-delete], [data-cancel-delete]").forEach(control => {
+    control.disabled = structurePending || !structureCanWrite();
+  });
+}
+
+function invalidateStructureConfirmation() {
+  structureConfirmation?.remove();
+  structureConfirmation = null;
+}
+
+function showStructurePanel(panel, trigger = document.activeElement) {
+  invalidateStructureConfirmation();
+  structureConfirmation = panel;
+  structurePanelTrigger = trigger;
+  app.prepend(panel);
+  panel.focus({ preventScroll: true });
+  const header = document.querySelector(".topbar");
+  const top = panel.getBoundingClientRect().top + window.scrollY - (header?.getBoundingClientRect().height || 0) - 12;
+  window.scrollTo({ top: Math.max(0, top), behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+}
+
+function dismissStructurePanel() {
+  const trigger = structurePanelTrigger;
+  invalidateStructureConfirmation();
+  structurePanelTrigger = null;
+  if (trigger?.isConnected && !trigger.disabled) trigger.focus({ preventScroll: true });
+}
+
+function showStructureNotice(message, trigger = structurePanelTrigger || document.activeElement) {
+  if (location.hash !== "#zones-edit") return;
+  const panel = document.createElement("section");
+  panel.className = "structure-card structure-panel";
+  panel.tabIndex = -1;
+  panel.setAttribute("role", "alert");
+  panel.innerHTML = `<div class="detail-header"><h2>Aviso</h2><p>${escapeHTML(message)}</p></div><div class="actions"><button class="secondary-button" type="button" data-dismiss-notice>Cerrar</button></div>`;
+  panel.querySelector("[data-dismiss-notice]").addEventListener("click", dismissStructurePanel);
+  showStructurePanel(panel, trigger);
+}
+
+function requireStructureReload() {
+  structureNeedsReload = true;
+  invalidateStructureConfirmation();
+  updateStructureControls();
+}
+
+async function writeStructure(kind, method, body, previous = null) {
+  if (structurePending || !structureCanWrite()) return false;
+  if (previous && (!Number.isSafeInteger(previous.version) || previous.version < 1)) {
+    requireStructureReload();
+    showStructureNotice("Los datos están desactualizados. Recarga el inventario antes de continuar.");
+    return false;
+  }
+  const currentList = kind === "locations" ? data.locations : data.zones;
+  if (previous && !currentList.some(entry => entry.id === previous.id && entry.version === body.expected_version)) {
+    requireStructureReload();
+    showStructureNotice("Los datos están desactualizados. Recarga la página antes de continuar.");
+    return false;
+  }
+  const snapshot = JSON.stringify(data);
+  structurePending = true;
+  updateStructureControls();
+  try {
+    const url = `/api/${kind}${previous ? `/${encodeURIComponent(previous.id)}?inventory_id=home-main` : ""}`;
+    const response = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!response.ok) {
+      let code;
+      try { code = (await response.json()).error?.code; } catch {}
+      const messages = {
+        400: "Los datos no son válidos. No se ha guardado el cambio.",
+        401: "Tu sesión ha caducado. Vuelve a acceder.",
+        403: "No tienes permiso para modificar el inventario.",
+        404: "No se ha encontrado el recurso o el inventario. Recarga los datos.",
+        409: code === "LOCATION_NOT_EMPTY" ? "La ubicación contiene zonas o contenedores. Recarga los datos y vacíala antes de eliminarla." : "Los datos han cambiado en otro dispositivo. Recarga el inventario antes de volver a intentarlo."
+      };
+      if (response.status === 403) structureRole = "denied";
+      if ([404, 409].includes(response.status) || response.status >= 500) requireStructureReload();
+      showStructureNotice(messages[response.status] || "No se pudo confirmar el cambio. Recarga el inventario antes de volver a intentarlo.");
+      return false;
+    }
+    const result = await response.json();
+    const list = kind === "locations" ? data.locations : data.zones;
+    if (JSON.stringify(data) !== snapshot) throw new Error("Inventory changed");
+    const index = previous ? list.findIndex(entry => entry.id === previous.id) : -1;
+    if (previous && (index < 0 || list[index].version !== body.expected_version)) throw new Error("Inventory changed");
+    if (method === "DELETE") {
+      if (result.deleted !== previous.id) throw new Error("Invalid response");
+      if (kind === "zones") {
+        const expected = body.expected_containers;
+        if (!Array.isArray(result.moved_containers) || result.moved_containers.length !== expected.length || expected.some(c => !result.moved_containers.some(m => m.id === c.id && Number.isSafeInteger(m.version) && m.version === c.version + 1))) throw new Error("Invalid response");
+        for (const moved of result.moved_containers) {
+          const container = data.containers.find(c => c.id === moved.id);
+          if (!container || container.zoneId !== previous.id) throw new Error("Invalid response");
+        }
+        for (const moved of result.moved_containers) {
+          const container = data.containers.find(c => c.id === moved.id);
+          container.zoneId = null; container.zone_id = null; container.version = moved.version;
+        }
+      }
+      list.splice(index, 1);
+    } else {
+      const item = result[kind === "locations" ? "location" : "zone"];
+      if (!item || !item.id || !Number.isSafeInteger(item.version) || item.version < 1 || (previous && item.id !== previous.id) || (kind === "zones" && item.location_id !== (previous?.locationId || body.location_id))) throw new Error("Invalid response");
+      const updated = kind === "zones" ? { ...item, locationId: item.location_id } : { ...item };
+      if (previous) list.splice(index, 1, updated);
+      else {
+        if (list.some(entry => entry.id === item.id)) throw new Error("Duplicate ID");
+        list.push(updated);
+      }
+    }
+    return true;
+  } catch {
+    requireStructureReload();
+    showStructureNotice("No se pudo confirmar el cambio o el inventario ha cambiado. Recarga la página antes de volver a intentarlo.");
+    return false;
+  } finally { structurePending = false; updateStructureControls(); }
+}
+
 function zonesEditView(expandedLocations = new Set()) {
+  structureConfirmation = null;
   screenTitle.textContent = "Gestionar ubicaciones y zonas";
   setActiveTab("");
   app.innerHTML = `
-    <section class="detail-header settings-header"><h2>Ubicaciones y zonas</h2><p>Crea la estructura que necesites. Toca una ubicación para desplegar o plegar sus zonas.</p></section>
+    <section class="detail-header settings-header"><h2>Ubicaciones y zonas</h2>${structureNeedsReload ? "<p>Recarga la página para actualizar el inventario antes de continuar.</p>" : structureRole === "viewer" || structureRole === "denied" ? "<p>Solo tienes permiso de lectura.</p>" : ""}<p>Crea la estructura que necesites. Toca una ubicación para desplegar o plegar sus zonas.</p></section>
     <form class="inline-create" id="locationForm">
       <input id="locationName" maxlength="60" placeholder="Nueva ubicación" autocomplete="off" required />
       <button class="primary-button" type="submit">Añadir</button>
@@ -1005,7 +1139,7 @@ function zonesEditView(expandedLocations = new Set()) {
           <div class="structure-head">
             <button class="structure-toggle" type="button" data-toggle-location="${loc.id}" aria-expanded="${expanded}" aria-controls="location-body-${loc.id}">
               <span class="structure-chevron">${uiIcon("chevronDown")}</span>
-              <span class="structure-title"><strong>${escapeHTML(loc.name)}</strong><small>${zones.length} zonas · ${total} contenedores</small></span>
+              <span class="structure-title"><strong>${escapeHTML(loc.name)}</strong><small>${countLabel(zones.length, "zona", "zonas")} · ${countLabel(total, "contenedor", "contenedores")}</small></span>
             </button>
             <div class="mini-actions">
               <button class="icon-action" type="button" data-rename-location="${loc.id}" aria-label="Renombrar ${escapeHTML(loc.name)}" title="Renombrar">${uiIcon("edit")}</button>
@@ -1016,72 +1150,83 @@ function zonesEditView(expandedLocations = new Set()) {
             <div class="zone-editor-list ${zones.length ? "has-zones" : ""}">
               ${zones.length ? zones.map((zone, index) => {
                 const count=data.containers.filter(c=>c.zoneId===zone.id).length;
-                return `<div class="zone-editor-row" data-zone-row="${zone.id}"><span class="tree-branch" aria-hidden="true">${index === zones.length - 1 ? "└" : "├"}</span><div class="zone-editor-copy"><strong>${escapeHTML(zone.name)}</strong><small>${count} contenedores</small></div><div class="mini-actions"><button class="icon-action" type="button" data-rename-zone="${zone.id}" aria-label="Renombrar ${escapeHTML(zone.name)}" title="Renombrar">${uiIcon("edit")}</button><button class="icon-action danger-text" type="button" data-delete-zone="${zone.id}" aria-label="Eliminar ${escapeHTML(zone.name)}" title="Eliminar">${uiIcon("trash")}</button></div></div>`;
+                return `<div class="zone-editor-row" data-zone-row="${zone.id}"><span class="tree-branch" aria-hidden="true">${index === zones.length - 1 ? "└" : "├"}</span><div class="zone-editor-copy"><strong>${escapeHTML(zone.name)}</strong><small>${countLabel(count, "contenedor", "contenedores")}</small></div><div class="mini-actions"><button class="icon-action" type="button" data-rename-zone="${zone.id}" aria-label="Renombrar ${escapeHTML(zone.name)}" title="Renombrar">${uiIcon("edit")}</button><button class="icon-action danger-text" type="button" data-delete-zone="${zone.id}" aria-label="Eliminar ${escapeHTML(zone.name)}" title="Eliminar">${uiIcon("trash")}</button></div></div>`;
               }).join("") : `<p class="structure-note">Sin zonas. Los contenedores se pueden guardar directamente aquí.</p>`}
             </div>
             <form class="add-zone-form zone-child-form" data-add-zone="${loc.id}">
               <input maxlength="60" placeholder="Nueva zona" autocomplete="off" required />
               <button class="secondary-button" type="submit">+ Zona</button>
             </form>
-            ${direct ? `<p class="helper zone-direct-note">${direct} contenedores están directamente en esta ubicación y pueden convivir con las zonas.</p>` : ""}
+            ${direct ? `<p class="helper zone-direct-note">${countLabel(direct, "contenedor", "contenedores")} ${direct === 1 ? "está" : "están"} directamente en esta ubicación y ${direct === 1 ? "puede" : "pueden"} convivir con las zonas.</p>` : ""}
           </div>
         </article>`;
       }).join("") : `<div class="empty"><strong>Aún no hay ubicaciones</strong>Crea la primera para empezar a organizar tu espacio.</div>`}
     </section>`;
 
+  updateStructureControls();
   app.querySelectorAll("[data-toggle-location]").forEach(btn => btn.addEventListener("click", () => {
     const id = btn.dataset.toggleLocation;
     expandedLocations.has(id) ? expandedLocations.delete(id) : expandedLocations.add(id);
     zonesEditView(expandedLocations);
   }));
+  const finish = async (kind, method, body, previous, message) => {
+    const success = await writeStructure(kind, method, body, previous);
+    if (location.hash === "#zones-edit") {
+      if (success) { zonesEditView(expandedLocations); showToast(message); }
+    }
+    return success;
+  };
   app.querySelector("#locationForm")?.addEventListener("submit", e => {
-    e.preventDefault(); if (inventoryIsReadOnly()) return; const input=app.querySelector("#locationName"); const name=input.value.trim(); if(!name)return;
-    data.locations.push({id:newId("loc"),name}); saveData(); zonesEditView(expandedLocations); showToast("Ubicación añadida");
+    e.preventDefault(); const name = app.querySelector("#locationName").value.trim();
+    if (name) return finish("locations", "POST", { inventory_id: "home-main", name }, null, "Ubicación añadida");
   });
   app.querySelectorAll("[data-add-zone]").forEach(form => form.addEventListener("submit", e => {
-    e.preventDefault(); if (inventoryIsReadOnly()) return; const locationId=form.dataset.addZone; const input=form.querySelector("input"); const name=input.value.trim(); if(!name)return;
-    data.zones.push({id:newId("zone"),locationId,name}); saveData(); expandedLocations.add(locationId); zonesEditView(expandedLocations); showToast("Zona añadida");
+    e.preventDefault(); const name = form.querySelector("input").value.trim();
+    if (name) return finish("zones", "POST", { inventory_id: "home-main", location_id: form.dataset.addZone, name }, null, "Zona añadida");
   }));
-  app.querySelectorAll("[data-rename-location]").forEach(btn => btn.addEventListener("click", e => {
-    e.stopPropagation(); if (inventoryIsReadOnly()) return; const loc=locationById(btn.dataset.renameLocation); const name=window.prompt("Nuevo nombre de la ubicación:",loc.name)?.trim(); if(!name)return;
-    loc.name=name; saveData(); zonesEditView(expandedLocations); showToast("Ubicación actualizada");
-  }));
-  app.querySelectorAll("[data-rename-zone]").forEach(btn => btn.addEventListener("click", () => {
-    if (inventoryIsReadOnly()) return;
-    const zone=zoneById(btn.dataset.renameZone); const name=window.prompt("Nuevo nombre de la zona:",zone.name)?.trim(); if(!name)return;
-    zone.name=name; saveData(); zonesEditView(expandedLocations); showToast("Zona actualizada");
-  }));
-  app.querySelectorAll("[data-delete-zone]").forEach(btn => btn.addEventListener("click", () => {
-    if (inventoryIsReadOnly()) return;
-    const zone = zoneById(btn.dataset.deleteZone);
-    const containers = data.containers.filter(c => c.zoneId === zone?.id);
-    if (!zone || !locationById(zone.locationId) || containers.some(c => c.locationId !== zone.locationId)) {
-      window.alert("La zona tiene relaciones incoherentes. No se ha eliminado ni movido ningún dato.");
-      return;
+  for (const [selector, kind, key] of [["[data-rename-location]", "locations", "renameLocation"], ["[data-rename-zone]", "zones", "renameZone"]]) {
+    app.querySelectorAll(selector).forEach(btn => btn.addEventListener("click", e => {
+      e.stopPropagation(); if (structurePending) return;
+      const item = kind === "locations" ? locationById(btn.dataset[key]) : zoneById(btn.dataset[key]);
+      if (!item) return;
+      const name = window.prompt(`Nuevo nombre de la ${kind === "locations" ? "ubicación" : "zona"}:`, item.name)?.trim();
+      if (name && name !== item.name) return finish(kind, "PATCH", { name, expected_version: item.version }, item, "Nombre actualizado");
+    }));
+  }
+  function confirmDelete(item, kind, containers = [], trigger) {
+    if (structurePending || !structureCanWrite()) return;
+    invalidateStructureConfirmation();
+    if (!Number.isSafeInteger(item.version) || item.version < 1 || containers.some(c => !Number.isSafeInteger(c.version) || c.version < 1)) {
+      requireStructureReload();
+      showStructureNotice("Los datos están desactualizados. Recarga el inventario antes de continuar."); return;
     }
-    const msg = containers.length
-      ? `“${zone.name}” contiene ${containers.length} contenedores. Se moverán a “Sin zona” dentro de “${locationById(zone.locationId).name}”, conservando sus índices.\n\nMover a Sin zona y eliminar zona: ¿continuar?`
-      : `¿Eliminar la zona “${zone.name}”?`;
-    if (!window.confirm(msg)) return;
-    containers.forEach(c => { c.zoneId = null; });
-    data.zones = data.zones.filter(z => z.id !== zone.id);
-    saveData(); zonesEditView(expandedLocations); showToast("Zona eliminada");
+    const confirmedVersion = item.version;
+    const confirmed = containers.map(c => ({ id: c.id, version: c.version }));
+    const panel = document.createElement("section");
+    panel.className = "structure-card structure-panel";
+    panel.tabIndex = -1;
+    panel.setAttribute("role", "region");
+    panel.setAttribute("aria-label", "Confirmar eliminación");
+    panel.innerHTML = `<div class="detail-header"><h2>Confirmar eliminación</h2><p>¿Eliminar ${kind === "zones" ? "la zona" : "la ubicación vacía"} “${escapeHTML(item.name)}”?</p>${containers.length ? `<p>Estos contenedores pasarán a «Sin zona» y conservarán sus índices:</p><ul>${containers.map(c => `<li>${escapeHTML(c.id)} · ${escapeHTML(c.name)}</li>`).join("")}</ul>` : ""}</div><div class="actions"><button class="secondary-button" type="button" data-cancel-delete>Cancelar</button><button class="confirm-danger-button" type="button" data-confirm-delete>Eliminar</button></div>`;
+    panel.querySelector("[data-cancel-delete]").addEventListener("click", dismissStructurePanel);
+    panel.querySelector("[data-confirm-delete]").addEventListener("click", async () => {
+      const body = kind === "zones" ? { expected_version: confirmedVersion, expected_containers: confirmed } : { expected_version: confirmedVersion };
+      await finish(kind, "DELETE", body, item, kind === "zones" ? "Zona eliminada" : "Ubicación eliminada");
+    });
+    showStructurePanel(panel, trigger);
+  }
+  app.querySelectorAll("[data-delete-zone]").forEach(btn => btn.addEventListener("click", () => {
+    const zone = zoneById(btn.dataset.deleteZone); if (!zone) return;
+    const containers = data.containers.filter(c => c.zoneId === zone.id);
+    if (!locationById(zone.locationId) || containers.some(c => c.locationId !== zone.locationId)) { showStructureNotice("Los datos están desactualizados. Recarga el inventario.", btn); return; }
+    confirmDelete(zone, "zones", containers, btn);
   }));
   app.querySelectorAll("[data-delete-location]").forEach(btn => btn.addEventListener("click", e => {
-    e.stopPropagation();
-    if (inventoryIsReadOnly()) return;
-    const loc = locationById(btn.dataset.deleteLocation);
-    if (!loc) return;
-    const count = data.containers.filter(c => c.locationId === loc.id).length;
-    const zcount = data.zones.filter(z => z.locationId === loc.id).length;
-    if (count || zcount) {
-      window.alert(`“${loc.name}” contiene ${zcount} zonas y ${count} contenedores. Primero mueve o elimina explícitamente sus zonas y contenedores. No se ha eliminado nada.`);
-      return;
+    e.stopPropagation(); const loc = locationById(btn.dataset.deleteLocation); if (!loc) return;
+    if (data.containers.some(c => c.locationId === loc.id) || data.zones.some(z => z.locationId === loc.id)) {
+      showStructureNotice("La ubicación contiene zonas o contenedores. Vacíala antes de eliminarla.", btn); return;
     }
-    if (!window.confirm(`¿Eliminar la ubicación vacía “${loc.name}”?`)) return;
-    data.locations = data.locations.filter(l => l.id !== loc.id);
-    expandedLocations.delete(loc.id);
-    saveData(); zonesEditView(expandedLocations); showToast("Ubicación eliminada");
+    confirmDelete(loc, "locations", [], btn);
   }));
 }
 function personalizationView() {
@@ -1160,9 +1305,9 @@ function transferView() {
   app.innerHTML = `
     <section class="detail-header transfer-header">
       <div class="detail-meta">
-        <span class="pill">${counts.locations} ubicaciones</span>
-        <span class="pill">${counts.zones} zonas</span>
-        <span class="pill">${counts.containers} contenedores</span>
+        <span class="pill">${countLabel(counts.locations, "ubicación", "ubicaciones")}</span>
+        <span class="pill">${countLabel(counts.zones, "zona", "zonas")}</span>
+        <span class="pill">${countLabel(counts.containers, "contenedor", "contenedores")}</span>
       </div>
       <h2>Copia de seguridad</h2>
       <p>Exporta los datos que estás consultando como copia de seguridad.</p>
@@ -1189,7 +1334,7 @@ function transferView() {
     </section>
 
     <section class="backup-note">
-      <strong>${counts.items} referencias indexadas</strong>
+      <strong>${countLabel(counts.items, "referencia", "referencias")} ${counts.items === 1 ? "indexada" : "indexadas"}</strong>
       <p>La copia incluye también toda la estructura de ubicaciones y zonas.</p>
     </section>
   `;
@@ -1221,7 +1366,7 @@ function route() {
   const raw = location.hash.replace(/^#/, "") || "home";
   const [section, id] = raw.split("/");
 
-  if (section === "zones-edit" || (loadState !== "remote" && ["new", "new-location", "edit", "move"].includes(section))) {
+  if (loadState !== "remote" && ["zones-edit", "new", "new-location", "edit", "move"].includes(section)) {
     screenTitle.textContent = "Edición no disponible";
     app.innerHTML = `<div class="empty"><strong>Edición no disponible todavía</strong>Esta acción aún no está conectada a la sincronización remota. No se ha guardado ningún cambio.<div class="actions"><button class="primary-button" data-home>Ir al inicio</button></div></div>`;
     app.querySelector("[data-home]")?.addEventListener("click", () => navigate("#home"));
@@ -1275,6 +1420,7 @@ async function startApp() {
   const result = await loadInventory(fetch, loadData);
   data = result.data;
   loadState = result.state;
+  structureRole = result.role ?? null;
   if (result.state === "remote") {
     status.hidden = true;
   } else if (result.state === "fallback") {

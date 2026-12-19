@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 
 const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
-const remote = { inventory: { id: "home-main" }, locations: [{ id: "l", name: "Remota" }], zones: [{ id: "z", location_id: "l", name: "Zona" }], containers: [{ id: "C053", uid: "u", location_id: "l", zone_id: null, name: "Caja", type: null, version: 4 }], items: [{ id: "i", container_id: "C053", name: "Objeto", note: "Nota", version: 2 }], item_photos: [{ id: "p", item_id: "i", object_key: "foto" }] };
+const remote = { inventory: { id: "home-main" }, locations: [{ id: "l", name: "Remota", version: 1 }], zones: [{ id: "z", location_id: "l", name: "Zona", version: 2 }], containers: [{ id: "C053", uid: "u", location_id: "l", zone_id: null, name: "Caja", type: null, version: 4 }], items: [{ id: "i", container_id: "C053", name: "Objeto", note: "Nota", version: 2 }], item_photos: [{ id: "p", item_id: "i", object_key: "foto" }] };
 const legacy = { locations: [{ id: "old", name: "Local" }], zones: [], containers: [], nextContainerNumber: 1 };
 
 async function launch(response, hash = "#home") {
@@ -30,7 +30,7 @@ test("carga remota y renderiza sin mezclar ni escribir datos locales", async () 
   assert.equal(app.calls[0][0], "/api/data?inventory_id=home-main");
   assert.match(app.get("#app").innerHTML, /Remota/);
   assert.doesNotMatch(app.get("#app").innerHTML, /Local/);
-  assert.match(app.get("#app").innerHTML, /1 contenedores · 1 referencias/);
+  assert.match(app.get("#app").innerHTML, /1 contenedor · 1 referencia/);
   assert.equal(app.writes.length, 0);
   assert.equal(vm.runInContext('data.containers[0].items[0].photos[0].object_key', app.context), "foto");
   assert.equal(vm.runInContext('data.containers[0].zoneId', app.context), null);
@@ -53,7 +53,7 @@ for (const status of [401, 403, 404]) test(`${status} muestra error sin revelar 
 
 test("rutas de escritura no conectadas permanecen bloqueadas", async () => {
   for (const hash of ["#zones-edit"]) {
-    const app = await launch(ok(), hash);
+    const app = await launch(new Error("offline"), hash);
     assert.match(app.get("#app").innerHTML, /no está conectada/);
     assert.equal(app.writes.length, 0);
   }
@@ -267,4 +267,161 @@ test("la ficha de un elemento con fotografías no ofrece eliminar", async () => 
   assert.equal(vm.runInContext("data.containers[0].items[0].photos.length", app.context), 1);
   assert.doesNotMatch(app.get("#app").innerHTML, /data-delete-item/);
   assert.match(app.get("#app").innerHTML, /No se puede eliminar un elemento con fotografías/);
+});
+
+
+test("estructura remota env?a versiones y conserva contenedores al eliminar zona", async () => {
+  const app = await launch(ok());
+  vm.runInContext("data.containers[0].zoneId = 'z'", app.context);
+  app.context.fetch = async (...args) => { app.calls.push(args); return { ok: true, json: async () => ({ deleted: 'z', moved_containers: [{ id: 'C053', version: 5 }] }) }; };
+  assert.equal(await vm.runInContext("writeStructure('zones', 'DELETE', {expected_version: 2, expected_containers: [{id: 'C053', version: 4}]}, zoneById('z'))", app.context), true);
+  assert.deepEqual(JSON.parse(app.calls.at(-1)[1].body), { expected_version: 2, expected_containers: [{ id: 'C053', version: 4 }] });
+  assert.equal(vm.runInContext("data.containers[0].zoneId", app.context), null);
+  assert.equal(vm.runInContext("data.containers[0].version", app.context), 5);
+  assert.equal(vm.runInContext("data.containers[0].items[0].name", app.context), "Objeto");
+  assert.equal(app.writes.length, 0);
+});
+
+for (const status of [401, 403, 404, 409, 500, 'network']) test(`estructura rechazada ${status} conserva inventario`, async () => {
+  const app = await launch(ok()); const before = vm.runInContext('JSON.stringify(data)', app.context); let message = '';
+  app.context.showStructureNotice = value => { message = value; };
+  app.context.fetch = async () => { if (status === 'network') throw Error('offline'); return { ok: false, status, json: async () => ({error: {code: 'VERSION_CONFLICT'}}) }; };
+  assert.equal(await vm.runInContext("writeStructure('locations', 'PATCH', {name:'Nueva', expected_version:1}, locationById('l'))", app.context), false);
+  assert.equal(vm.runInContext('JSON.stringify(data)', app.context), before); assert.ok(message); assert.equal(app.writes.length, 0);
+});
+
+test("estructura impide env?os duplicados y escritura en fallback", async () => {
+  const app = await launch(ok()); let resolve; let count = 0;
+  app.context.fetch = () => { count++; return new Promise(r => { resolve = r; }); };
+  const first = vm.runInContext("writeStructure('locations', 'POST', {inventory_id:'home-main', name:'Nueva'})", app.context);
+  assert.equal(await vm.runInContext("writeStructure('locations', 'POST', {inventory_id:'home-main', name:'Nueva'})", app.context), false);
+  resolve({ok:true, json:async () => ({location:{id:'new',name:'Nueva',version:1}})}); assert.equal(await first, true); assert.equal(count, 1);
+  vm.runInContext("loadState = 'fallback'", app.context);
+  assert.equal(await vm.runInContext("writeStructure('locations', 'POST', {inventory_id:'home-main', name:'Otra'})", app.context), false); assert.equal(count, 1);
+});
+
+
+test("formularios de estructura crean y renombran mediante API", async () => {
+  for (const kind of ['location-create', 'zone-create', 'location-rename', 'zone-rename']) {
+    const app = await launch(ok());
+    vm.runInContext(`globalThis.handlers = {}; globalThis.control = { value: 'Nuevo', dataset: {addZone:'l', renameLocation:'l', renameZone:'z'}, querySelector() { return this; }, addEventListener(event, fn) { handlers[event] = fn; } }; app.querySelector = () => control; app.querySelectorAll = () => [control]; window.prompt = () => 'Nuevo';`, app.context);
+    app.context.fetch = async (...args) => { app.calls.push(args); const zone = kind.startsWith('zone'); return {ok:true, json:async () => zone ? {zone:{id:kind.endsWith('create')?'new':'z',location_id:'l',name:'Nuevo',version:3}} : {location:{id:kind.endsWith('create')?'new':'l',name:'Nuevo',version:2}}}; };
+    // Capture the specific control handler without relying on a browser DOM.
+    vm.runInContext(`globalThis.listeners = {}; app.querySelector = selector => ({value:'Nuevo', addEventListener:(event,fn)=>listeners[selector+':'+event]=fn}); app.querySelectorAll = selector => [{dataset:{addZone:'l',renameLocation:'l',renameZone:'z'}, querySelector:()=>({value:'Nuevo'}), addEventListener:(event,fn)=>listeners[selector+':'+event]=fn}]; zonesEditView();`, app.context);
+    const selector = kind === 'location-create' ? '#locationForm:submit' : kind === 'zone-create' ? '[data-add-zone]:submit' : kind === 'location-rename' ? '[data-rename-location]:click' : '[data-rename-zone]:click';
+    await app.context.listeners[selector]({preventDefault(){}, stopPropagation(){}});
+    const [url, options] = app.calls.at(-1); const body = JSON.parse(options.body);
+    assert.equal(options.method, kind.endsWith('create') ? 'POST' : 'PATCH');
+    assert.match(url, kind.startsWith('zone') ? /api\/zones/ : /api\/locations/);
+    if (kind.endsWith('rename')) assert.equal(body.expected_version, kind.startsWith('zone') ? 2 : 1);
+    if (kind === 'zone-create') assert.equal(body.location_id, 'l');
+    assert.equal(app.writes.length, 0);
+  }
+});
+
+
+test("cambio local durante la peticion no aplica una respuesta parcial", async () => {
+  const app = await launch(ok()); let resolve;
+  vm.runInContext("data.containers[0].zoneId = 'z'", app.context);
+  app.context.fetch = () => new Promise(r => { resolve = r; });
+  const pending = vm.runInContext("writeStructure('zones','DELETE',{expected_version:2,expected_containers:[{id:'C053',version:4}]},zoneById('z'))", app.context);
+  vm.runInContext("data.zones = []", app.context);
+  const before = vm.runInContext("JSON.stringify(data)", app.context);
+  resolve({ok:true,json:async()=>({deleted:'z',moved_containers:[{id:'C053',version:5}]})});
+  assert.equal(await pending, false);
+  assert.equal(vm.runInContext("JSON.stringify(data)", app.context), before);
+  assert.equal(vm.runInContext("structureNeedsReload", app.context), true);
+});
+
+test("registro reemplazado con el mismo ID se actualiza sin afectar otros", async () => {
+  const app = await launch(ok());
+  app.context.fetch = async () => ({ok:true,json:async()=>({location:{id:'l',name:'Nueva',version:2}})});
+  assert.equal(await vm.runInContext("globalThis.old = locationById('l'); data.locations[0] = {...old}; writeStructure('locations','PATCH',{name:'Nueva',expected_version:1},old)", app.context), true);
+  assert.equal(vm.runInContext("data.locations[0].name", app.context), 'Nueva');
+});
+
+test("respuesta incierta bloquea reintentos y conflictos invalidan confirmacion", async () => {
+  for (const status of ['network', 409, 500]) {
+    const app = await launch(ok()); let count = 0;
+    vm.runInContext("globalThis.panel = {removed:false, remove(){this.removed=true}}; structureConfirmation=panel", app.context);
+    app.context.fetch = async () => { count++; if(status === 'network') throw Error('offline'); return {ok:false,status,json:async()=>({error:{code:'VERSION_CONFLICT'}})}; };
+    await vm.runInContext("writeStructure('zones','DELETE',{expected_version:2,expected_containers:[]},zoneById('z'))", app.context);
+    assert.equal(vm.runInContext("panel.removed && structureNeedsReload", app.context), true);
+    assert.equal(await vm.runInContext("writeStructure('zones','DELETE',{expected_version:2,expected_containers:[]},zoneById('z'))", app.context), false);
+    assert.equal(count, 1);
+  }
+});
+
+test("permisos y peticiones pendientes deshabilitan controles", async () => {
+  const app = await launch(ok());
+  vm.runInContext("globalThis.controls = [{disabled:false},{disabled:false}]; app.querySelectorAll = () => controls", app.context);
+  let resolve; app.context.fetch = () => new Promise(r => { resolve = r; });
+  const pending = vm.runInContext("writeStructure('locations','POST',{inventory_id:'home-main',name:'Nueva'})", app.context);
+  assert.equal(vm.runInContext("controls.every(c => c.disabled)", app.context), true);
+  resolve({ok:false,status:403,json:async()=>({error:{code:'FORBIDDEN'}})}); await pending;
+  assert.equal(vm.runInContext("controls.every(c => c.disabled) && !structureCanWrite()", app.context), true);
+  const viewer = await launch({ok:true,status:200,json:async()=>({...remote, role:'viewer'})}, '#zones-edit');
+  assert.equal(vm.runInContext("structureCanWrite()", viewer.context), false);
+  assert.match(viewer.get('#app').innerHTML, /permiso de lectura/);
+});
+
+test("solo hay una confirmacion activa y el conflicto la invalida", async () => {
+  const app = await launch(ok(), '#zones-edit');
+  vm.runInContext(`globalThis.listeners={}; globalThis.panels=[];
+    app.querySelector = () => ({value:'',addEventListener(){}});
+    app.querySelectorAll = selector => selector === '[data-delete-zone]' ? [{dataset:{deleteZone:'z'},addEventListener:(event,fn)=>listeners.zone=fn}] : [];
+    document.createElement = () => { const p={removed:false, handlers:{}, remove(){this.removed=true}, setAttribute(){}, focus(){}, getBoundingClientRect(){return {top:200}}, querySelector(sel){return {addEventListener:(event,fn)=>p.handlers[sel]=fn}}}; panels.push(p); return p; };
+    app.prepend=()=>{}; window.scrollY=0; window.scrollTo=()=>{}; document.querySelector=()=>({getBoundingClientRect:()=>({height:80})}); zonesEditView();`, app.context);
+  app.context.listeners.zone(); app.context.listeners.zone();
+  assert.equal(vm.runInContext("panels.length === 2 && panels[0].removed && !panels[1].removed", app.context), true);
+  app.context.fetch = async () => ({ok:false,status:409,json:async()=>({error:{code:'CONTAINERS_CONFLICT'}})});
+  await app.context.panels[1].handlers['[data-confirm-delete]']();
+  assert.equal(vm.runInContext("panels[1].removed && structureNeedsReload", app.context), true);
+});
+
+test("respuesta tras navegar no vuelve a la gestion", async () => {
+  const app = await launch(ok(), '#zones-edit'); let resolve;
+  vm.runInContext(`globalThis.listeners={}; app.querySelector = selector => ({value:'Nueva',addEventListener:(event,fn)=>listeners[selector]=fn}); app.querySelectorAll=()=>[]; zonesEditView();`, app.context);
+  app.context.fetch = () => new Promise(r => {resolve=r});
+  const pending = app.context.listeners['#locationForm']({preventDefault(){}});
+  app.context.location.hash = '#home'; app.get('#app').innerHTML = 'pantalla nueva';
+  resolve({ok:true,json:async()=>({location:{id:'new',name:'Nueva',version:1}})}); await pending;
+  assert.equal(app.get('#app').innerHTML, 'pantalla nueva');
+  assert.equal(vm.runInContext("data.locations.some(l=>l.id==='new')", app.context), true);
+});
+
+
+test("contadores usan singular y plural", async () => {
+  const app = await launch(ok(), "#zones-edit");
+  assert.match(app.get("#app").innerHTML, /1 zona \u00b7 1 contenedor/);
+  assert.equal(vm.runInContext("countLabel(0, 'zona', 'zonas')", app.context), "0 zonas");
+  assert.equal(vm.runInContext("countLabel(2, 'zona', 'zonas')", app.context), "2 zonas");
+});
+
+test("aviso de ubicacion ocupada desplaza, enfoca y restaura el foco", async () => {
+  const app = await launch(ok(), "#zones-edit");
+  vm.runInContext(`globalThis.listeners={}; globalThis.panels=[]; globalThis.scrolls=[];
+    globalThis.trigger={isConnected:true, disabled:false, focus(){this.focused=true}}; document.activeElement=trigger;
+    app.querySelector=()=>({addEventListener(){}});
+    app.querySelectorAll=selector=>selector==='[data-delete-location]' ? [Object.assign(trigger,{dataset:{deleteLocation:'l'},addEventListener:(event,fn)=>listeners.remove=fn})] : [];
+    document.createElement=()=>{const p={handlers:{},remove(){this.removed=true},setAttribute(){},focus(options){this.focusOptions=options},getBoundingClientRect(){return {top:300}},querySelector(sel){return {addEventListener:(event,fn)=>p.handlers[sel]=fn}}}; panels.push(p);return p};
+    document.querySelector=()=>({getBoundingClientRect:()=>({height:80})}); app.prepend=()=>{};
+    window.scrollY=100; window.scrollTo=options=>scrolls.push(options); window.matchMedia=()=>({matches:true}); zonesEditView();`, app.context);
+  app.context.listeners.remove({stopPropagation(){}});
+  assert.match(app.context.panels[0].innerHTML, /contiene zonas o contenedores/);
+  assert.equal(app.context.panels[0].focusOptions.preventScroll, true);
+  assert.equal(app.context.scrolls[0].top, 308);
+  assert.equal(app.context.scrolls[0].behavior, 'auto');
+  app.context.panels[0].handlers['[data-dismiss-notice]']();
+  assert.equal(app.context.trigger.focused, true);
+  assert.equal(app.calls.length, 1);
+});
+
+
+test("la frase de contenedores directos concuerda en singular y plural", async () => {
+  const app = await launch(ok(), "#zones-edit");
+  vm.runInContext("zonesEditView(new Set(['l']))", app.context);
+  assert.match(app.get("#app").innerHTML, /1 contenedor est\u00e1 directamente en esta ubicaci\u00f3n y puede convivir/);
+  vm.runInContext("data.containers.push({...data.containers[0], id: 'C054'}); zonesEditView(new Set(['l']))", app.context);
+  assert.match(app.get("#app").innerHTML, /2 contenedores est\u00e1n directamente en esta ubicaci\u00f3n y pueden convivir/);
 });
