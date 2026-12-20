@@ -180,19 +180,24 @@ function adaptRemoteData(payload) {
   });
 }
 
-async function loadInventory(fetchInventory, loadLegacy) {
+async function loadInventory(fetchInventory) {
   try {
-    const response = await fetchInventory("/api/data?inventory_id=home-main");
+    const response = await fetchInventory("/api/data?inventory_id=home-main", { redirect: "follow", cache: "no-store" });
+    if (response.redirected || (response.url && new URL(response.url, location.href).origin !== location.origin)) {
+      return { state: "denied", status: 401, data: clone(EMPTY_DATA) };
+    }
     if ([401, 403, 404].includes(response.status)) return { state: "denied", status: response.status, data: clone(EMPTY_DATA) };
-    if (!response.ok) throw new Error("Request failed");
+    if (!response.ok) return { state: "unavailable", data: clone(EMPTY_DATA) };
+    const contentType = response.headers?.get("content-type");
+    if (contentType && !/\bapplication\/(?:[\w.+-]*\+)?json\b/i.test(contentType)) {
+      return { state: "denied", status: 401, data: clone(EMPTY_DATA) };
+    }
     const payload = await response.json();
     return { state: "remote", data: adaptRemoteData(payload), role: payload.role ?? payload.inventory?.role ?? null };
   } catch {
-    try { return { state: "fallback", data: loadLegacy() }; }
-    catch { return { state: "unavailable", data: clone(EMPTY_DATA) }; }
+    return { state: "unavailable", data: clone(EMPTY_DATA) };
   }
 }
-
 
 // Las escrituras locales heredadas permanecen desactivadas.
 function inventoryIsReadOnly() {
@@ -1414,10 +1419,16 @@ document.addEventListener("click", event => {
 
 window.addEventListener("hashchange", route);
 
+let inventoryRequestPending = false;
 async function startApp() {
+  if (inventoryRequestPending) return;
+  inventoryRequestPending = true;
   const status = document.querySelector("#loadStatus");
+  loadState = "loading";
+  status.hidden = true;
   app.innerHTML = `<div class="empty"><strong>Cargando inventario…</strong>Espera un momento.</div>`;
-  const result = await loadInventory(fetch, loadData);
+  const result = await loadInventory(fetch);
+  inventoryRequestPending = false;
   data = result.data;
   loadState = result.state;
   structureRole = result.role ?? null;
@@ -1430,16 +1441,43 @@ async function startApp() {
     status.hidden = false;
     status.textContent = result.state === "denied"
       ? ({ 401: "Tu sesión no está disponible. Vuelve a acceder para consultar el inventario.", 403: "No tienes acceso a este inventario.", 404: "No se ha encontrado el inventario." })[result.status]
-      : "No se pudo cargar el inventario ni la copia local. Comprueba la conexión y vuelve a intentarlo.";
-    app.innerHTML = `<div class="empty"><strong>Inventario no disponible</strong>Recarga la página para volver a intentarlo.</div>`;
+      : "No se pudo comprobar el acceso al inventario. Comprueba la conexión y vuelve a intentarlo.";
+    app.innerHTML = `<div class="empty"><strong>Inventario no disponible</strong><div class="actions"><button class="primary-button" type="button" data-retry-inventory>Volver a intentar</button></div></div>`;
+    app.querySelector("[data-retry-inventory]")?.addEventListener("click", startApp);
     return;
   }
   route();
 }
 startApp();
 
+const versionButton = document.querySelector("#appVersion");
+const versionPanel = document.querySelector("#versionPanel");
+function closeVersionPanel() {
+  versionPanel.hidden = true;
+  settingsBtn.focus();
+}
+versionButton.addEventListener("click", () => {
+  document.querySelector("#versionText").textContent = versionButton.textContent;
+  document.querySelector("#versionBuild").textContent = versionButton.dataset.build;
+  settingsMenu.classList.remove("is-open");
+  settingsBtn.setAttribute("aria-expanded", "false");
+  versionPanel.hidden = false;
+  document.querySelector("#versionTitle").focus();
+});
+document.querySelector("#closeVersion").addEventListener("click", closeVersionPanel);
+versionPanel.addEventListener("keydown", event => {
+  if (event.key === "Escape") closeVersionPanel();
+});
+
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    navigator.serviceWorker.register("./sw.js").then(registration => {
+      const notice = () => { if (registration.waiting && navigator.serviceWorker.controller) document.querySelector("#updateStatus").hidden = false; };
+      notice();
+      registration.addEventListener("updatefound", () => {
+        const worker = registration.installing;
+        worker?.addEventListener("statechange", () => { if (worker.state === "installed") notice(); });
+      });
+    }).catch(() => {});
   });
 }

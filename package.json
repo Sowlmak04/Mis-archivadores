@@ -4,8 +4,12 @@
   "description": "PWA personal para localizar objetos guardados en casa mediante una estructura sencilla y configurable. El objetivo es poder saber rápidamente **qué hay guardado y dónde está**, con preparación para sincronización entre dispositivos, fotografías y acceso mediante NFC.",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "test:containers": "node --test tests/containers.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "test:containers": "node --test tests/containers.test.mjs",
+    "version:generate": "node scripts/release.cjs",
+    "version:check": "node scripts/release.cjs --check",
+    "publish:test": "npm run version:check && npm test && wrangler deploy --config wrangler.test.jsonc",
+    "publish:production": "npm run version:check && npm test && wrangler deploy --config wrangler.jsonc"
   },
   "repository": {
     "type": "git",

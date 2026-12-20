@@ -128,3 +128,9 @@ En **Editar zonas**, las ubicaciones aparecen plegadas por defecto para facilita
 ### Orden alfabético de ubicaciones
 
 Las ubicaciones se presentan automáticamente de A a Z, con comparación adaptada al español. El orden se calcula a partir del nombre y no añade ninguna propiedad de orden al modelo de datos.
+
+## Versionado y publicación con Wrangler
+
+La única versión editable de la aplicación está en `version.json`. Tras modificar la aplicación o esa versión, ejecuta `npm run version:generate` y revisa los archivos generados `public/index.html` y `public/sw.js`. Ejecuta `npm run version:check` y `npm test` antes de publicar. Los archivos de texto que participan en la compilación usan finales LF mediante `.gitattributes`; la comprobación detecta CRLF en copias existentes. Para publicar con autorización, `npm run publish:test` utiliza explícitamente `wrangler.test.jsonc` y `npm run publish:production` utiliza `wrangler.jsonc`; ambos ejecutan primero la comprobación y las pruebas. Un `wrangler deploy` directo omite esas comprobaciones.
+
+La compilación incorpora identificadores de contenido, valida todos los recursos antes de instalar el service worker y mantiene la actualización en espera hasta que se cierren las ventanas anteriores. El HTML se descarga desde la raíz canónica. Un recurso ausente de la caché solo se recupera si la respuesta coincide con el contenido de la compilación; en caso contrario falla sin mezclar versiones. Cuando hay una actualización pendiente se indica en la aplicación: guarda los cambios y cierra todas sus ventanas antes de volver a abrirla. La versión y el identificador de compilación están disponibles pulsando la versión del menú. El inventario se solicita sin utilizar la caché HTTP, requiere acceso confirmado y no se muestra automáticamente la copia local si la conexión o la autenticación fallan.

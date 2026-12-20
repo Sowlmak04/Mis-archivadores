@@ -4,12 +4,13 @@ import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 
 const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
+const html = await readFile(new URL("../public/index.html", import.meta.url), "utf8");
 const remote = { inventory: { id: "home-main" }, locations: [{ id: "l", name: "Remota", version: 1 }], zones: [{ id: "z", location_id: "l", name: "Zona", version: 2 }], containers: [{ id: "C053", uid: "u", location_id: "l", zone_id: null, name: "Caja", type: null, version: 4 }], items: [{ id: "i", container_id: "C053", name: "Objeto", note: "Nota", version: 2 }], item_photos: [{ id: "p", item_id: "i", object_key: "foto" }] };
 const legacy = { locations: [{ id: "old", name: "Local" }], zones: [], containers: [], nextContainerNumber: 1 };
 
 async function launch(response, hash = "#home") {
   const elements = new Map();
-  const element = () => ({ innerHTML: "", textContent: "", hidden: false, dataset: {}, style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {} }, addEventListener() {}, setAttribute() {}, querySelector() { return null; }, querySelectorAll() { return []; }, contains() { return false; } });
+  const element = () => ({ innerHTML: "", textContent: "", hidden: false, dataset: {}, handlers: {}, focused: false, style: { setProperty() {} }, classList: { add() {}, remove() {}, toggle() {} }, addEventListener(type, handler) { this.handlers[type] = handler; }, setAttribute() {}, focus() { this.focused = true; }, querySelector(selector) { return selector === "[data-retry-inventory]" ? get(selector) : null; }, querySelectorAll() { return []; }, contains() { return false; } });
   const get = key => { if (!elements.has(key)) elements.set(key, element()); return elements.get(key); };
   const writes = [], calls = [];
   const context = { console, URL, Blob, setTimeout() {}, location: { hash }, navigator: {},
@@ -25,9 +26,17 @@ async function launch(response, hash = "#home") {
 }
 const ok = () => ({ ok: true, status: 200, json: async () => remote });
 
+test("manifest con credenciales y etiquetas de instalación para iOS y navegadores modernos", () => {
+  assert.match(html, /<link rel="manifest" href="\.\/manifest\.webmanifest" crossorigin="use-credentials"/);
+  assert.match(html, /<meta name="mobile-web-app-capable" content="yes"/);
+  assert.match(html, /<meta name="apple-mobile-web-app-capable" content="yes"/);
+  assert.match(html, /id="versionPanel"[^>]*aria-labelledby="versionTitle"[^>]*hidden/);
+});
+
 test("carga remota y renderiza sin mezclar ni escribir datos locales", async () => {
   const app = await launch(ok());
   assert.equal(app.calls[0][0], "/api/data?inventory_id=home-main");
+  assert.equal(app.calls[0][1].cache, "no-store");
   assert.match(app.get("#app").innerHTML, /Remota/);
   assert.doesNotMatch(app.get("#app").innerHTML, /Local/);
   assert.match(app.get("#app").innerHTML, /1 contenedor · 1 referencia/);
@@ -36,11 +45,55 @@ test("carga remota y renderiza sin mezclar ni escribir datos locales", async () 
   assert.equal(vm.runInContext('data.containers[0].zoneId', app.context), null);
 });
 
-test("fallo de red usa solo la copia local con aviso", async () => {
+test("fallo de red no revela la copia local", async () => {
   const app = await launch(new Error("offline"));
-  assert.match(app.get("#app").innerHTML, /Local/);
-  assert.match(app.get("#loadStatus").textContent, /copia local/);
+  assert.doesNotMatch(app.get("#app").innerHTML, /Local/);
+  assert.match(app.get("#loadStatus").textContent, /comprobar el acceso/);
   assert.equal(app.writes.length, 0);
+});
+
+test("reintento evita solicitudes duplicadas y recupera el inventario remoto", async () => {
+  const app = await launch(new Error("offline"));
+  assert.match(app.get("#app").innerHTML, /Volver a intentar/);
+  let resolve, calls = 0;
+  app.context.fetch = () => { calls++; return new Promise(done => { resolve = done; }); };
+  const retry = app.get("[data-retry-inventory]").handlers.click;
+  const first = retry();
+  await retry();
+  assert.equal(calls, 1);
+  assert.match(app.get("#app").innerHTML, /Cargando inventario/);
+  resolve(ok());
+  await first;
+  assert.match(app.get("#app").innerHTML, /Remota/);
+  assert.equal(app.get("#loadStatus").hidden, true);
+  assert.equal(app.writes.length, 0);
+});
+
+test("reintentos fallidos y sin autorización mantienen bloqueada la copia local", async () => {
+  const app = await launch(new Error("offline"));
+  for (const response of [{ ok: false, status: 401 }, new Error("offline")]) {
+    app.context.fetch = async () => { if (response instanceof Error) throw response; return response; };
+    await app.get("[data-retry-inventory]").handlers.click();
+    assert.match(app.get("#app").innerHTML, /Volver a intentar/);
+    assert.doesNotMatch(app.get("#app").innerHTML, /Local/);
+    assert.equal(app.writes.length, 0);
+  }
+});
+
+test("el panel integrado muestra la compilación completa y devuelve el foco al cerrar", async () => {
+  const app = await launch(ok());
+  app.get("#appVersion").textContent = "Mis Archivadores · v0.12.0";
+  app.get("#appVersion").dataset.build = "a".repeat(64);
+  app.get("#appVersion").handlers.click();
+  assert.equal(app.get("#versionPanel").hidden, false);
+  assert.equal(app.get("#versionBuild").textContent, "a".repeat(64));
+  assert.equal(app.get("#versionTitle").focused, true);
+  app.get("#closeVersion").handlers.click();
+  assert.equal(app.get("#versionPanel").hidden, true);
+  assert.equal(app.get("#settingsBtn").focused, true);
+  app.get("#appVersion").handlers.click();
+  app.get("#versionPanel").handlers.keydown({ key: "Escape" });
+  assert.equal(app.get("#versionPanel").hidden, true);
 });
 
 for (const status of [401, 403, 404]) test(`${status} muestra error sin revelar la copia local`, async () => {
@@ -54,7 +107,7 @@ for (const status of [401, 403, 404]) test(`${status} muestra error sin revelar 
 test("rutas de escritura no conectadas permanecen bloqueadas", async () => {
   for (const hash of ["#zones-edit"]) {
     const app = await launch(new Error("offline"), hash);
-    assert.match(app.get("#app").innerHTML, /no está conectada/);
+    assert.match(app.get("#app").innerHTML, /no disponible/);
     assert.equal(app.writes.length, 0);
   }
   const item = await launch(ok(), "#item/u/i");
@@ -69,7 +122,7 @@ test("importación desactivada en remoto y fallback, sin leer archivos ni altera
     const app = await launch(response, "#transfer");
     const before = vm.runInContext("JSON.stringify(data)", app.context);
     assert.doesNotMatch(app.get("#app").innerHTML, /id="importFile"|data-import/);
-    assert.match(app.get("#app").innerHTML, /data-export/);
+    if (!(response instanceof Error)) assert.match(app.get("#app").innerHTML, /data-export/);
     let read = false;
     app.context.testFile = { text() { read = true; throw new Error("should not read"); } };
     assert.equal(await vm.runInContext("importBackup(testFile)", app.context), false);
@@ -125,7 +178,7 @@ for (const status of [409, 401, 403, 404, 500, "network"]) test(`error ${status}
 test("fallback mantiene bloqueadas las rutas de contenedor", async () => {
   for (const hash of ["#new/z", "#new-location/l", "#edit/C053", "#move/C053"]) {
     const app = await launch(new Error("offline"), hash);
-    assert.match(app.get("#app").innerHTML, /no est. conectada/);
+    assert.match(app.get("#app").innerHTML, /no disponible/);
     assert.equal(app.writes.length, 0);
   }
 });
@@ -424,4 +477,16 @@ test("la frase de contenedores directos concuerda en singular y plural", async (
   assert.match(app.get("#app").innerHTML, /1 contenedor est\u00e1 directamente en esta ubicaci\u00f3n y puede convivir/);
   vm.runInContext("data.containers.push({...data.containers[0], id: 'C054'}); zonesEditView(new Set(['l']))", app.context);
   assert.match(app.get("#app").innerHTML, /2 contenedores est\u00e1n directamente en esta ubicaci\u00f3n y pueden convivir/);
+});
+
+for (const response of [
+  { ok: true, status: 200, redirected: true },
+  { ok: true, status: 200, headers: { get: () => "text/html" } },
+  { ok: false, status: 500 },
+  { ok: true, status: 200, json: async () => { throw Error("invalid JSON"); } }
+]) test("respuesta no autorizada o inv?lida no revela inventario local", async () => {
+  const app = await launch(response);
+  assert.doesNotMatch(app.get("#app").innerHTML, /Local/);
+  assert.match(app.get("#app").innerHTML, /no disponible/);
+  assert.equal(app.writes.length, 0);
 });
