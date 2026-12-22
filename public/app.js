@@ -1442,7 +1442,7 @@ async function startApp() {
     status.textContent = result.state === "denied"
       ? ({ 401: "Tu sesión no está disponible. Vuelve a acceder para consultar el inventario.", 403: "No tienes acceso a este inventario.", 404: "No se ha encontrado el inventario." })[result.status]
       : "No se pudo comprobar el acceso al inventario. Comprueba la conexión y vuelve a intentarlo.";
-    app.innerHTML = `<div class="empty"><strong>Inventario no disponible</strong><div class="actions"><button class="primary-button" type="button" data-retry-inventory>Volver a intentar</button></div></div>`;
+    app.innerHTML = `<div class="empty"><strong>Inventario no disponible</strong><div class="actions"><button class="primary-button" type="button" data-retry-inventory>Volver a intentar</button><a class="primary-button" href="/reauth/">Volver a iniciar sesión</a></div></div>`;
     app.querySelector("[data-retry-inventory]")?.addEventListener("click", startApp);
     return;
   }

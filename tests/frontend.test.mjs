@@ -55,6 +55,7 @@ test("fallo de red no revela la copia local", async () => {
 test("reintento evita solicitudes duplicadas y recupera el inventario remoto", async () => {
   const app = await launch(new Error("offline"));
   assert.match(app.get("#app").innerHTML, /Volver a intentar/);
+  assert.match(app.get("#app").innerHTML, /<a class="primary-button" href="\/reauth\/">Volver a iniciar sesión<\/a>/);
   let resolve, calls = 0;
   app.context.fetch = () => { calls++; return new Promise(done => { resolve = done; }); };
   const retry = app.get("[data-retry-inventory]").handlers.click;
@@ -99,6 +100,9 @@ test("el panel integrado muestra la compilación completa y devuelve el foco al 
 for (const status of [401, 403, 404]) test(`${status} muestra error sin revelar la copia local`, async () => {
   const app = await launch({ ok: false, status });
   assert.match(app.get("#app").innerHTML, /no disponible/);
+  assert.match(app.get("#app").innerHTML, /Volver a intentar/);
+  assert.match(app.get("#app").innerHTML, /href="\/reauth\/">Volver a iniciar sesión/);
+  assert.equal(app.context.location.hash, "#home");
   assert.ok(app.get("#loadStatus").textContent);
   assert.doesNotMatch(app.get("#app").innerHTML, /Local/);
   assert.equal(app.writes.length, 0);

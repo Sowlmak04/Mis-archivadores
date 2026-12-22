@@ -84,7 +84,7 @@ for (const fault of ['http', 'content', 'html', 'redirect', 'origin', 'offline']
 test('el generador rechaza marcadores ausentes o manipulados y detecta integridad incorrecta', async () => {
   const script = await readFile(new URL('../scripts/release.cjs', import.meta.url), 'utf8');
   const files = new Map();
-  for (const name of ['version.json', 'scripts/release.cjs', 'public/index.html', 'public/sw.js', ...Object.keys(release.assets).filter(p => p !== 'index.html').map(p => 'public/' + p)]) {
+  for (const name of ['version.json', 'scripts/release.cjs', 'public/index.html', 'public/sw.js', 'public/reauth/index.html', 'public/_headers', ...Object.keys(release.assets).filter(p => p !== 'index.html').map(p => 'public/' + p)]) {
     files.set(name, await readFile(new URL('../' + name, import.meta.url)));
   }
   function run(changes) {
@@ -103,7 +103,28 @@ test('el generador rechaza marcadores ausentes o manipulados y detecta integrida
   assert.throws(() => run([['public/index.html', s => s.replace('integrity="sha256-', 'integrity="broken-')]]), /integrity/);
   assert.throws(() => run([['public/app.js', s => s.replace('\n', '\r\n')]]), /LF line endings/);
   assert.equal(run([['public/index.html', s => s.replace(/sha256-([A-Za-z0-9])/, (_, c) => 'sha256-' + (c === 'A' ? 'B' : 'A'))]]), 1);
+  for (const file of ['public/reauth/index.html', 'public/_headers']) assert.equal(run([[file, s => s + '\n']]), 1);
 });
 test('no fuerza la activación ni reclama sesiones abiertas', () => {
   assert.doesNotMatch(source, /skipWaiting|clients\.claim/);
+});
+
+test('la recuperación se navega por red y regresa a la raíz', async () => {
+  const h = await harness(); await h.lifecycle('install');
+  for (const url of [base + 'reauth/', base + 'reauth/?next=https://evil.example/']) {
+    assert.equal(await h.request(url, 'navigate'), undefined);
+  }
+  assert.equal(h.calls.some(call => call.url.includes('/reauth/')), false);
+  const page = await readFile(new URL('../public/reauth/index.html', import.meta.url), 'utf8');
+  const headers = await readFile(new URL('../public/_headers', import.meta.url), 'utf8');
+  assert.match(headers, /\/reauth\/\s+Cache-Control: no-store/i);
+  assert.match(page, /href="\/"/);
+  assert.match(page, /Volviendo a Mis Archivadores…/);
+  assert.doesNotMatch(page, /Acceso recuperado|<link|<img|<iframe|<form|<script[^>]+src/i);
+  const scripts = [...page.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.equal(scripts.length, 1);
+  const destinations = [];
+  vm.runInNewContext(scripts[0][1], { location: { replace(url) { destinations.push(url); } } });
+  assert.deepEqual(destinations, ['/']);
+  assert.equal(Object.keys(release.assets).some(name => name.startsWith('reauth/')), false);
 });

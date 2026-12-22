@@ -6,3 +6,5 @@
 /public/assets/icon.svg text eol=lf
 /scripts/release.cjs text eol=lf
 /version.json text eol=lf
+/public/_headers text eol=lf
+/public/reauth/index.html text eol=lf

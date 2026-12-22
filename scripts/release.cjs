@@ -12,7 +12,8 @@ const assets = {
   'assets/icon.svg': 'image/svg+xml', 'assets/icon-180.png': 'image/png',
   'assets/icon-192.png': 'image/png', 'assets/icon-512.png': 'image/png'
 };
-for (const file of ['public/index.html', 'public/app.js', 'public/styles.css', 'public/sw.js', 'public/manifest.webmanifest', 'public/assets/icon.svg', 'scripts/release.cjs', 'version.json']) {
+const networkOnly = ['public/reauth/index.html', 'public/_headers'];
+for (const file of ['public/index.html', 'public/app.js', 'public/styles.css', 'public/sw.js', 'public/manifest.webmanifest', 'public/assets/icon.svg', ...networkOnly, 'scripts/release.cjs', 'version.json']) {
   if (read(file).includes(13)) throw Error(`${file}: expected LF line endings`);
 }
 function replaceOne(source, pattern, replacement, label) {
@@ -33,7 +34,7 @@ html = replaceOne(html, /(<link rel="stylesheet" href="\.\/styles\.css" integrit
 html = replaceOne(html, /(<script src="\.\/app\.js" integrity=")sha256-[A-Za-z0-9+/]{43}=("><\/script>)/g, '$1' + sri('public/app.js') + '$2', 'script integrity');
 const normalized = html.replace(buttonMarkers[0][0], buttonMarkers[0][0].replace(previous.build, 'BUILD').replace(`v${previous.version}`, 'vVERSION'));
 const swTemplate = sw.replace(releaseMarkers[0][0], 'const RELEASE = RELEASE_METADATA;');
-const build = hash(JSON.stringify({version, html: hash(normalized), sw: hash(swTemplate), assets: Object.fromEntries(Object.keys(assets).map(p => [p, hash(read('public/' + p))]))}));
+const build = hash(JSON.stringify({version, html: hash(normalized), sw: hash(swTemplate), assets: Object.fromEntries(Object.keys(assets).map(p => [p, hash(read('public/' + p))])), networkOnly: Object.fromEntries(networkOnly.map(p => [p, hash(read(p))]))}));
 html = normalized.replace('data-build="BUILD"', `data-build="${build}"`).replace('Mis Archivadores · vVERSION', `Mis Archivadores · v${version}`);
 const metadata = Object.fromEntries(Object.entries(assets).map(([p, type]) => [p, {hash: hash(read('public/' + p)), type}]));
 metadata['index.html'] = {hash: hash(html), type: 'text/html'};
